@@ -9,11 +9,13 @@ it against a stand-in for upstream's ``pinact_run.py``. Standard library only.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import subprocess  # nosec B404 -- runs the shim under test with a fixed argv.
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -107,6 +109,144 @@ class GrypeOverrideTests(unittest.TestCase):
 
     def test_the_cli_floor_covers_env_home_expansion(self) -> None:
         self.assertRegex(PLUGIN, r'required_trunk_version: ">=1\.22\.2"')
+
+
+# A stand-in for grype: `db update` notes itself, writes a little to stdout
+# (which must not reach Trunk's SARIF), waits so that concurrent callers
+# overlap, and stamps the check time as grype does. Any other call is a scan,
+# which reports its arguments and whether it was allowed to auto-update.
+FAKE_GRYPE = """\
+import json, os, sys, time
+db = os.environ["GRYPE_DB_CACHE_DIR"]
+log = os.environ["FAKE_GRYPE_LOG"]
+if sys.argv[1:3] == ["db", "update"]:
+    with open(log, "a", encoding="utf-8") as handle:
+        handle.write("update\\n")
+    print("update noise")
+    time.sleep(float(os.environ.get("FAKE_GRYPE_UPDATE_SECONDS", "0.5")))
+    if os.environ.get("FAKE_GRYPE_UPDATE_FAILS"):
+        sys.exit(1)
+    os.makedirs(os.path.join(db, "6"), exist_ok=True)
+    with open(os.path.join(db, "6", "last_update_check"), "w") as handle:
+        handle.write("stamp")
+    sys.exit(0)
+with open(log, "a", encoding="utf-8") as handle:
+    handle.write("scan\\n")
+print(json.dumps({
+    "argv": sys.argv[1:],
+    "auto_update": os.environ.get("GRYPE_DB_AUTO_UPDATE"),
+}))
+"""
+
+
+def grype_run() -> str:
+    """The grype scan command's folded `run:` value, joined as YAML joins it."""
+    section = PLUGIN.split("\n    - name: grype\n", 1)[1].split(
+        "\n    - name: pinact", 1
+    )[0]
+    lines = section.split("          run: >-\n", 1)[1].splitlines()
+    folded = []
+    for line in lines:
+        if not line.startswith(" " * 12):
+            break
+        folded.append(line.strip())
+    return " ".join(folded)
+
+
+class GrypeRefreshTests(unittest.TestCase):
+    """Scans never refresh; one locked `grype db update` per check interval."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        fake = bin_dir / "grype"
+        fake.write_text(f"#!{sys.executable}\n{FAKE_GRYPE}", encoding="utf-8")
+        fake.chmod(0o755)
+        self.db = root / "grype-shared" / "db"
+        self.log = root / "calls.log"
+        self.env = {
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "GRYPE_DB_CACHE_DIR": str(self.db),
+            "FAKE_GRYPE_LOG": str(self.log),
+        }
+
+    def argv(self, target: str) -> list[str]:
+        argv = shlex.split(grype_run().replace("${target}", target))
+        self.assertEqual(argv[:2], ["python3", "-c"])
+        argv[0] = sys.executable
+        return argv
+
+    def scan(self, target: str = "package-lock.json") -> dict:
+        result = subprocess.run(  # nosec B603 -- argv built from plugin.yaml.
+            self.argv(target),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+            env=self.env,
+        )
+        return json.loads(result.stdout)
+
+    def calls(self) -> list[str]:
+        if not self.log.exists():
+            return []
+        return self.log.read_text(encoding="utf-8").split()
+
+    def test_the_scan_keeps_upstream_arguments_and_never_auto_updates(self) -> None:
+        out = self.scan("pkg/package-lock.json")
+        self.assertEqual(
+            out["argv"], ["file:pkg/package-lock.json", "-o", "sarif", "--quiet"]
+        )
+        self.assertEqual(out["auto_update"], "false")
+
+    def test_a_missing_database_is_refreshed_once_before_scanning(self) -> None:
+        self.scan()
+        self.assertEqual(self.calls(), ["update", "scan"])
+        self.assertTrue((self.db.parent / "db-update.lock").exists())
+
+    def test_a_recent_check_skips_the_refresh(self) -> None:
+        (self.db / "6").mkdir(parents=True)
+        (self.db / "6" / "last_update_check").write_text("stamp", encoding="utf-8")
+        self.scan()
+        self.assertEqual(self.calls(), ["scan"])
+
+    def test_a_stale_check_is_refreshed(self) -> None:
+        stamp = self.db / "6" / "last_update_check"
+        stamp.parent.mkdir(parents=True)
+        stamp.write_text("stamp", encoding="utf-8")
+        old = time.time() - 3 * 3600
+        os.utime(stamp, (old, old))
+        self.scan()
+        self.assertEqual(self.calls(), ["update", "scan"])
+
+    def test_concurrent_scans_download_once(self) -> None:
+        # The failure this prevents: every concurrent scan downloading its
+        # own copy of the database into the same directory.
+        processes = [
+            subprocess.Popen(  # nosec B603 -- argv built from plugin.yaml.
+                self.argv(f"{n}/package-lock.json"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=self.env,
+            )
+            for n in range(6)
+        ]
+        for process in processes:
+            process.communicate(timeout=30)
+            self.assertEqual(process.returncode, 0)
+        self.assertEqual(self.calls().count("update"), 1)
+        self.assertEqual(self.calls().count("scan"), 6)
+
+    def test_a_failed_refresh_still_scans_with_the_database_it_has(self) -> None:
+        self.env["FAKE_GRYPE_UPDATE_FAILS"] = "1"
+        self.env["FAKE_GRYPE_UPDATE_SECONDS"] = "0"
+        out = self.scan()
+        self.assertEqual(self.calls(), ["update", "scan"])
+        self.assertEqual(out["auto_update"], "false")
 
 
 def oxipng_downloads() -> list[dict[str, str]]:

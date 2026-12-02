@@ -42,6 +42,14 @@ cheap way to confirm an override landed, rather than inferring it from behaviour
 `plugin.yaml`. Upstream scopes its cache per repository, which duplicated a
 1.9 GB database 61 times on the shared runner.
 
+**grype refreshes that database one process at a time (unreleased, v1.6.0).**
+Each scan used to check for and download a new database itself, so when it
+turned over every concurrent lockfile scan started its own 3.5 GB download,
+and every download Trunk's time budget killed left a `grype-db-download*`
+folder behind. The scan now runs `grype db update` under an exclusive lock
+beside the database, only when the last check is over two hours old, and
+then scans with auto-update off. See the comment in `plugin.yaml`.
+
 **pinact runs with double-dash flags.** Upstream's wrapper still builds
 `pinact run -format sarif`, which pinact v5 rejects, so every pull request that
 touched a workflow failed changed-file linting in repositories on pinact@5. The
