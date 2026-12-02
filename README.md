@@ -42,7 +42,7 @@ cheap way to confirm an override landed, rather than inferring it from behaviour
 `plugin.yaml`. Upstream scopes its cache per repository, which duplicated a
 1.9 GB database 61 times on the shared runner.
 
-**grype refreshes that database one process at a time (unreleased, v1.6.0).**
+**grype refreshes that database one process at a time (v1.6.0).**
 Each scan used to check for and download a new database itself, so when it
 turned over every concurrent lockfile scan started its own 3.5 GB download,
 and every download Trunk's time budget killed left a `grype-db-download*`
@@ -66,11 +66,11 @@ by CPU. Remove it once upstream selects the macOS asset by CPU.
 **oxlint lints and Prettier formats, without oxfmt.** Upstream v1.11.0 gave
 oxlint a format command running oxfmt at a different width from Prettier, and
 the two rewrote each other's output. The override disables the oxfmt command
-and, from v1.4.0 (unreleased), replaces upstream's `tools: [oxfmt]` with
+and, from v1.4.0, replaces upstream's `tools: [oxfmt]` with
 `[oxlint]`, so a repository that enables oxlint no longer downloads a
 formatter nothing runs. (`tools: []` does not work: Trunk keeps upstream's.)
 
-**Ruff formats Python (v1.4.0, unreleased).** The fleet uses one formatter per
+**Ruff formats Python (v1.4.0).** The fleet uses one formatter per
 language, and for Python that is Ruff, in place of black. Upstream ships Ruff's
 format command disabled; the override switches it on. Trunk merges commands on
 their `[name, version, platforms]` tuple rather than replacing the list, so only
@@ -81,7 +81,7 @@ repository's Ruff configuration selects the import rules (`I`); with them,
 import order is reported as a Ruff lint finding, which Ruff's own fix
 (`ruff check --select I --fix`) resolves.
 
-**trufflehog reports unverified secrets (v1.5.0, unreleased).** Upstream runs
+**trufflehog reports unverified secrets (v1.6.0).** Upstream runs
 trufflehog with `--only-verified`, which reports a secret only when trufflehog
 can log in with it, so a private key, a revoked or test credential, or a token
 for an internal service passed silently. The override runs it with
@@ -103,6 +103,11 @@ cannot locate in the file is dropped. Mark a test fixture with an inline
 Repositories pin an immutable tag (`v1.1.0`, …), not the original `v1`, so
 Renovate's Trunk manager can propose each release like any other dependency.
 Tags are never moved.
+
+There is no v1.5.0. The trufflehog change was prepared under that number but
+never tagged, and it shipped in v1.6.0 together with the grype refresh. A
+repository moving from v1.4.0 to v1.6.0 may therefore see trufflehog findings
+for unverified secrets that were silent before.
 
 ## What does not belong here
 
