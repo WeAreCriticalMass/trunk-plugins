@@ -114,3 +114,8 @@ for unverified secrets that were silent before.
 Anything a single repository needs. This file is read by every repository that
 adopts it, so a rule that suits one of them is a rule the rest have to work
 around.
+
+## Verification and agent rules
+
+- Agent guidance: [`AGENTS.md`](AGENTS.md)
+- Local validation: `mise run ci:validate` (`mise run test` via `mise.toml`)
