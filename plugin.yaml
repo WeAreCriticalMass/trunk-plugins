@@ -1,3 +1,4 @@
+---
 version: 0.1
 # The grype override below uses `${env.HOME}`, which older CLIs do not expand
 # inside a linter environment. Pinning the floor here means a repository on an
