@@ -1,0 +1,5 @@
+{
+  "profile": "unknown",
+  "extras": ["ruff"],
+  "source": "alidade fleet-tooling trunk-profiles.v1"
+}
