@@ -229,15 +229,9 @@ class GrypeRefreshTests(unittest.TestCase):
         self.assertEqual(self.calls(), ["scan"])
 
     def test_a_stale_check_is_refreshed(self) -> None:
-        self.stamp(25)
+        self.stamp(3)
         self.scan()
         self.assertEqual(self.calls(), ["update", "scan"])
-
-    def test_a_check_within_the_day_skips_the_refresh(self) -> None:
-        # Once a day, not grype's two-hour interval: each refresh is 3.5 GB.
-        self.stamp(23)
-        self.scan()
-        self.assertEqual(self.calls(), ["scan"])
 
     def test_only_the_refresh_downloads_inside_the_database_directory(self) -> None:
         # Trunk passes no TMPDIR, so grype would otherwise download to /tmp.

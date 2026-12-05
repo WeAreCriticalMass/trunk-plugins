@@ -71,11 +71,9 @@ lint:
     # GB in all). So the scan command no longer refreshes. It runs
     # `grype db update` first, under an exclusive `flock` on
     # `grype-shared/db-update.lock`, and only when the last update check is
-    # older than a day; it then scans with GRYPE_DB_AUTO_UPDATE=false. A
-    # process that waited for the lock looks again before downloading, and
-    # finds the database fresh. A day, not grype's own two-hour interval: every
-    # refresh is a 3.5 GB download, and grype accepts a database up to five
-    # days old, so one refresh a day keeps the margin at four days.
+    # older than grype's own two-hour check interval; it then scans with
+    # GRYPE_DB_AUTO_UPDATE=false. A process that waited for the lock looks
+    # again before downloading, and finds the database fresh.
     #
     # The refresh downloads inside the database directory. Trunk runs a linter
     # with only the environment its definition names, so TMPDIR is unset and
@@ -110,7 +108,7 @@ lint:
           run: >-
             python3 -c 'import fcntl, glob, os, subprocess, sys, time;
             db = os.environ["GRYPE_DB_CACHE_DIR"];
-            due = lambda: time.time() - max([os.path.getmtime(p) for p in glob.glob(os.path.join(db, "*", "last_update_check"))] or [0]) > 86400;
+            due = lambda: time.time() - max([os.path.getmtime(p) for p in glob.glob(os.path.join(db, "*", "last_update_check"))] or [0]) > 7200;
             os.makedirs(db, exist_ok=True);
             tmp = os.path.join(db, "tmp");
             plain = lambda: os.path.isdir(tmp) and not os.path.islink(tmp) and not os.path.ismount(tmp);

@@ -47,21 +47,18 @@ Each scan used to check for and download a new database itself, so when it
 turned over every concurrent lockfile scan started its own 3.5 GB download,
 and every download Trunk's time budget killed left a `grype-db-download*`
 folder behind. The scan now runs `grype db update` under an exclusive lock
-beside the database, only when the last check is over a day old (two hours
-before the next release), and then scans with auto-update off. See the
-comment in `plugin.yaml`.
+beside the database, only when the last check is over two hours old, and
+then scans with auto-update off. See the comment in `plugin.yaml`.
 
-**grype refreshes once a day and downloads inside the database directory
-(unreleased).** Trunk runs a linter with only the environment its definition
-names, so TMPDIR was unset and an interrupted refresh left its 205 MB archive
-in `/tmp` on the system disk, where nothing cleans it. The refresh now gets
+**grype's refresh downloads inside the database directory (unreleased).**
+Trunk runs a linter with only the environment its definition names, so
+TMPDIR was unset and an interrupted refresh left its 205 MB archive in `/tmp`
+on the system disk, where nothing cleans it. The refresh now gets
 TMPDIR=`grype-shared/db/tmp`, on the database's volume; the scan keeps the
 caller's TMPDIR. If that path cannot be a plain directory, the refresh is
-skipped with a message, and a failed refresh is reported. A refresh runs when
-the last check is over a day old: each refresh is a 3.5 GB download, and grype
-accepts a database up to five days old. The fix applies only to repositories pinning a release that
-contains it; jobs on older pins still refresh every two hours and stage in
-`/tmp`.
+skipped with a message, and a failed refresh is reported. The fix applies
+only to repositories pinning a release that contains it; jobs on older pins
+still stage in `/tmp`.
 
 **pinact runs with double-dash flags.** Upstream's wrapper still builds
 `pinact run -format sarif`, which pinact v5 rejects, so every pull request that
