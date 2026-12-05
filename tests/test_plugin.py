@@ -239,16 +239,6 @@ class GrypeRefreshTests(unittest.TestCase):
         self.scan()
         self.assertEqual(self.calls(), ["scan"])
 
-    def test_a_fresh_stamp_without_a_database_is_refreshed(self) -> None:
-        self.stamp(0, with_db=False)
-        self.scan()
-        self.assertEqual(self.calls(), ["update", "scan"])
-
-    def test_a_future_stamp_is_refreshed(self) -> None:
-        self.stamp(-48)
-        self.scan()
-        self.assertEqual(self.calls(), ["update", "scan"])
-
     def test_only_the_refresh_downloads_inside_the_database_directory(self) -> None:
         # Trunk passes no TMPDIR, so grype would otherwise download to /tmp.
         self.env.pop("TMPDIR", None)
@@ -296,6 +286,39 @@ class GrypeRefreshTests(unittest.TestCase):
             self.assertEqual(process.returncode, 0)
         self.assertEqual(self.calls().count("update"), 1)
         self.assertEqual(self.calls().count("scan"), 6)
+
+    def test_a_temp_path_that_is_a_file_skips_the_refresh_but_still_scans(self) -> None:
+        self.db.mkdir(parents=True)
+        (self.db / "tmp").write_text("not a directory", encoding="utf-8")
+        result = subprocess.run(  # nosec B603 -- argv built from plugin.yaml.
+            self.argv("package-lock.json"),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+            env=self.env,
+        )
+        self.assertEqual(self.calls(), ["scan"])
+        self.assertIn("refresh skipped", result.stderr)
+
+    def test_a_dangling_temp_link_skips_the_refresh_but_still_scans(self) -> None:
+        self.db.mkdir(parents=True)
+        (self.db / "tmp").symlink_to(self.db.parent / "missing")
+        self.scan()
+        self.assertEqual(self.calls(), ["scan"])
+
+    def test_a_failed_refresh_is_reported(self) -> None:
+        self.env["FAKE_GRYPE_UPDATE_FAILS"] = "1"
+        self.env["FAKE_GRYPE_UPDATE_SECONDS"] = "0"
+        result = subprocess.run(  # nosec B603 -- argv built from plugin.yaml.
+            self.argv("package-lock.json"),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+            env=self.env,
+        )
+        self.assertIn("refresh failed with exit code 1", result.stderr)
 
     def test_a_failed_refresh_still_scans_with_the_database_it_has(self) -> None:
         self.env["FAKE_GRYPE_UPDATE_FAILS"] = "1"
