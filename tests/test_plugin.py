@@ -272,15 +272,24 @@ class GrypeRefreshTests(unittest.TestCase):
     def test_a_fresh_marker_in_staging_cannot_suppress_a_due_refresh(self) -> None:
         self.stamp(3)
         staging = self.db / ".staging"
-        staging.mkdir()
+        staging.mkdir(mode=0o700)
+        staging.chmod(0o700)  # Valid under any test runner umask.
         (staging / "last_update_check").write_text("stamp", encoding="utf-8")
         self.scan()
         self.assertEqual(self.calls(), ["update", "scan"])
 
     def test_staging_is_private_whatever_the_umask(self) -> None:
-        for umask in (0o022, 0o002, 0o000):
+        # 077, 477 and 777 would otherwise strip owner bits or leave a
+        # directory the updater cannot open.
+        for umask in (0o022, 0o002, 0o000, 0o077, 0o477, 0o777):
             with self.subTest(umask=oct(umask)):
                 self.setUp()
+                # A provisioned cache: a stale database, the lock, and the
+                # test's own logs exist already, so only staging is new.
+                self.stamp(3)
+                (self.db.parent / "db-update.lock").touch()
+                self.log.touch()
+                Path(f"{self.log}.tmpdir").touch()
                 result = self.run_shim(umask=umask)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.calls(), ["update", "scan"])
@@ -307,8 +316,22 @@ class GrypeRefreshTests(unittest.TestCase):
         (self.db / ".staging").mkdir(mode=0o700)
         result = self.run_shim(patch="os.geteuid = lambda: os.getuid() + 1")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("owned by this user", result.stderr)
+        self.assertIn("refresh skipped", result.stderr)
         self.assertEqual(self.calls(), ["scan"])
+
+    @unittest.skipIf(os.geteuid() == 0, "root can write to a 0500 directory")
+    def test_a_read_only_staging_dir_skips_the_refresh_but_still_scans(
+        self,
+    ) -> None:
+        self.stamp(3)
+        staging = self.db / ".staging"
+        staging.mkdir()
+        staging.chmod(0o500)
+        result = self.run_shim()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("refresh skipped", result.stderr)
+        self.assertEqual(self.calls(), ["scan"])
+        self.assertEqual(stat.S_IMODE(staging.lstat().st_mode), 0o500)
 
     def test_a_mount_point_at_the_staging_path_skips_the_refresh(self) -> None:
         self.stamp(3)
