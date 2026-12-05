@@ -54,13 +54,12 @@ then scans with auto-update off. See the comment in `plugin.yaml`.
 Trunk runs a linter with only the environment its definition names, so
 TMPDIR was unset and an interrupted refresh left its 205 MB archive in `/tmp`
 on the system disk, where nothing cleans it. The refresh now stages in
-`grype-shared/db/tmp` (or a fresh `db/tmp-*` if that path is unusable), only
-after checking it is a real directory on the database's device and not a
-mount point; the scan keeps the caller's TMPDIR. A missing `grype-shared`
-(an unmounted cache drive) is never created, so no download starts. No error
-in the refresh stops the scan, and a failed refresh is reported. The fix
-applies only to repositories pinning a release that contains it; jobs on
-older pins still stage in `/tmp`.
+`grype-shared/db/tmp`, used only if it is a real directory on the database's
+device and not a mount point (otherwise the refresh is skipped with a
+message); the scan keeps the caller's TMPDIR. No error in the refresh stops
+the scan, and a failed refresh is reported. The fix applies only to
+repositories pinning a release that contains it; jobs on older pins still
+stage in `/tmp`.
 
 **pinact runs with double-dash flags.** Upstream's wrapper still builds
 `pinact run -format sarif`, which pinact v5 rejects, so every pull request that

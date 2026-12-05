@@ -186,7 +186,7 @@ class GrypeRefreshTests(unittest.TestCase):
 
     def argv(self, target: str) -> list[str]:
         argv = shlex.split(grype_run().replace("${target}", target))
-        self.assertEqual(argv[:2], ["python3", "-c"])
+        self.assertEqual(argv[:3], ["python3", "-I", "-c"])
         argv[0] = sys.executable
         return argv
 
@@ -287,62 +287,40 @@ class GrypeRefreshTests(unittest.TestCase):
         self.assertEqual(self.calls().count("update"), 1)
         self.assertEqual(self.calls().count("scan"), 6)
 
-    def test_a_file_at_the_temp_path_falls_back_and_bootstraps_a_cold_cache(
+    def test_a_file_at_the_temp_path_skips_the_refresh_but_still_scans(self) -> None:
+        self.stamp(3)
+        (self.db / "tmp").write_text("not a directory", encoding="utf-8")
+        result = self.run_shim()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("refresh skipped", result.stderr)
+        self.assertEqual(self.calls(), ["scan"])
+
+    def test_a_link_at_the_temp_path_skips_the_refresh_and_is_never_followed(
         self,
     ) -> None:
-        (self.db).mkdir()
-        (self.db / "tmp").write_text("not a directory", encoding="utf-8")
-        self.scan()
-        self.assertEqual(self.calls(), ["update", "scan"])
-        [staged] = self.tmpdirs()
-        self.assertEqual(Path(staged).parent, self.db)
-        self.assertTrue(Path(staged).name.startswith("tmp-"))
-
-    def test_a_link_at_the_temp_path_falls_back_and_never_follows_it(self) -> None:
+        self.stamp(3)
         elsewhere = self.db.parent.parent / "elsewhere"
         elsewhere.mkdir()
-        self.db.mkdir()
         (self.db / "tmp").symlink_to(elsewhere)
-        self.scan()
-        [staged] = self.tmpdirs()
-        self.assertEqual(Path(staged).parent, self.db)
+        result = self.run_shim()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), ["scan"])
         self.assertEqual(list(elsewhere.iterdir()), [])
 
-    def test_a_dangling_link_at_the_temp_path_falls_back(self) -> None:
-        self.db.mkdir()
+    def test_a_dangling_link_at_the_temp_path_skips_the_refresh(self) -> None:
+        self.stamp(3)
         (self.db / "tmp").symlink_to(self.db.parent / "missing")
-        self.scan()
-        [staged] = self.tmpdirs()
-        self.assertTrue(Path(staged).name.startswith("tmp-"))
-
-    def test_an_unwritable_temp_directory_falls_back(self) -> None:
-        if os.geteuid() == 0:
-            self.skipTest("root ignores directory permissions")
-        self.db.mkdir()
-        (self.db / "tmp").mkdir(mode=0o500)
-        self.addCleanup((self.db / "tmp").chmod, 0o700)
-        self.scan()
-        [staged] = self.tmpdirs()
-        self.assertTrue(Path(staged).name.startswith("tmp-"))
-
-    def test_a_missing_cache_root_is_never_created(self) -> None:
-        # An unmounted cache drive: its root is absent, so nothing is written
-        # under the empty mount point and no download starts.
-        self.db.parent.rmdir()
         result = self.run_shim()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("is the cache drive mounted", result.stderr)
-        self.assertNotIn("update", self.calls())
-        self.assertFalse(self.db.parent.exists())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), ["scan"])
+        self.assertFalse((self.db.parent / "missing").exists())
 
-    def test_a_cache_root_reached_through_a_dangling_link_is_refused(self) -> None:
-        # ~/.cache linked to a drive that is not mounted.
+    def test_a_fresh_runner_bootstraps_its_cache(self) -> None:
+        # No grype-shared yet: the refresh creates it, as before this change.
         self.db.parent.rmdir()
-        self.db.parent.symlink_to(self.db.parent.parent / "unmounted")
-        result = self.run_shim()
-        self.assertIn("is the cache drive mounted", result.stderr)
-        self.assertNotIn("update", self.calls())
-        self.assertFalse((self.db.parent.parent / "unmounted").exists())
+        self.scan()
+        self.assertEqual(self.calls(), ["update", "scan"])
+        self.assertEqual(self.tmpdirs(), [str(self.db / "tmp")])
 
     def test_a_refresh_error_never_stops_the_scan(self) -> None:
         self.stamp(3)
