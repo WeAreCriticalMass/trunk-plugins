@@ -71,18 +71,24 @@ lint:
     # GB in all). So the scan command no longer refreshes. It runs
     # `grype db update` first, under an exclusive `flock` on
     # `grype-shared/db-update.lock`, and only when the last update check is
-    # older than a day; it then scans with GRYPE_DB_AUTO_UPDATE=false. A
-    # process that waited for the lock looks again before downloading, and
-    # finds the database fresh. A day, not grype's own two-hour interval: every
-    # refresh is a 3.5 GB download, and grype accepts a database up to five
-    # days old, so one refresh a day keeps the margin at four days.
+    # older than a day, or when no schema directory holds both a database and
+    # a check stamp, or when the stamp is in the future; it then scans with
+    # GRYPE_DB_AUTO_UPDATE=false. A process that waited for the lock looks
+    # again before downloading, and finds the database fresh. A day, not
+    # grype's own two-hour interval: every refresh is a 3.5 GB download, and
+    # grype accepts a database up to five days old, so one refresh a day keeps
+    # the margin at four days.
     #
-    # Downloads stay beside the database. Trunk runs a linter with only the
-    # environment its definition names, so TMPDIR is unset and grype's
-    # downloader falls back to /tmp, on the system disk. An interrupted refresh
-    # left its 205 MB archive there, where nothing cleans it: 35 of them,
-    # 6.6 GB, between 1 and 4 December 2026. TMPDIR is now
-    # `grype-shared/tmp`, next to the database and on the same volume.
+    # The refresh downloads inside the database directory. Trunk runs a linter
+    # with only the environment its definition names, so TMPDIR is unset and
+    # grype's downloader falls back to /tmp, on the system disk. An interrupted
+    # refresh left its 205 MB archive there, where nothing cleans it: 35 of
+    # them, 6.6 GB, between 1 and 4 December 2026. Only the refresh gets
+    # TMPDIR=`db/tmp`, created under the lock; the scan keeps the caller's
+    # TMPDIR. If `db/tmp` is a link or on another volume, the refresh is skipped
+    # with a message rather than falling back to /tmp, and the scan uses the
+    # database it has. The shim deletes nothing: leftovers stay on the
+    # database's volume for Keeper.
     #
     # The update runs in its own session and holds the lock itself, so when
     # Trunk kills a job mid-download, the download still finishes, and no
@@ -105,13 +111,12 @@ lint:
           run: >-
             python3 -c 'import fcntl, glob, os, subprocess, sys, time;
             db = os.environ["GRYPE_DB_CACHE_DIR"];
-            due = lambda: time.time() - max([os.path.getmtime(p) for p in glob.glob(os.path.join(db, "*", "last_update_check"))] or [0]) > 86400;
-            shared = os.path.dirname(os.path.normpath(db));
-            os.environ["TMPDIR"] = os.path.join(shared, "tmp");
+            age = lambda: min([time.time() - os.path.getmtime(s) for s in [os.path.join(os.path.dirname(v), "last_update_check") for v in glob.glob(os.path.join(db, "*", "vulnerability.db"))] if os.path.exists(s)] or [float("inf")]);
+            due = lambda: not 0 <= age() <= 86400;
             os.makedirs(db, exist_ok=True);
-            os.makedirs(os.environ["TMPDIR"], exist_ok=True);
-            lock = open(os.path.join(shared, "db-update.lock"), "a");
-            due() and (fcntl.flock(lock, fcntl.LOCK_EX), due() and subprocess.run(["grype", "db", "update", "--quiet"], stdout=sys.stderr, pass_fds=[lock.fileno()], start_new_session=True, check=False));
+            tmp = os.path.join(db, "tmp");
+            lock = open(os.path.join(os.path.dirname(os.path.normpath(db)), "db-update.lock"), "a");
+            due() and (fcntl.flock(lock, fcntl.LOCK_EX), due() and (os.makedirs(tmp, exist_ok=True), os.path.isdir(tmp) and not os.path.islink(tmp) and os.stat(tmp).st_dev == os.stat(db).st_dev and subprocess.run(["grype", "db", "update", "--quiet"], stdout=sys.stderr, env=dict(os.environ, TMPDIR=tmp), pass_fds=[lock.fileno()], start_new_session=True, check=False) or print("grype: database refresh skipped: " + tmp + " is not a directory on the database volume", file=sys.stderr)));
             lock.close();
             os.environ["GRYPE_DB_AUTO_UPDATE"] = "false";
             os.execvp("grype", ["grype", "file:" + sys.argv[1], "-o", "sarif", "--quiet"])'

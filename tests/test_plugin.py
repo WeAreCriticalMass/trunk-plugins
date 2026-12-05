@@ -129,6 +129,8 @@ if sys.argv[1:3] == ["db", "update"]:
     if os.environ.get("FAKE_GRYPE_UPDATE_FAILS"):
         sys.exit(1)
     os.makedirs(os.path.join(db, "6"), exist_ok=True)
+    with open(os.path.join(db, "6", "vulnerability.db"), "w") as handle:
+        handle.write("db")
     with open(os.path.join(db, "6", "last_update_check"), "w") as handle:
         handle.write("stamp")
     sys.exit(0)
@@ -194,6 +196,16 @@ class GrypeRefreshTests(unittest.TestCase):
         )
         return json.loads(result.stdout)
 
+    def stamp(self, hours_ago: float, with_db: bool = True) -> None:
+        schema = self.db / "6"
+        schema.mkdir(parents=True, exist_ok=True)
+        if with_db:
+            (schema / "vulnerability.db").write_text("db", encoding="utf-8")
+        stamp = schema / "last_update_check"
+        stamp.write_text("stamp", encoding="utf-8")
+        when = time.time() - hours_ago * 3600
+        os.utime(stamp, (when, when))
+
     def calls(self) -> list[str]:
         if not self.log.exists():
             return []
@@ -212,39 +224,60 @@ class GrypeRefreshTests(unittest.TestCase):
         self.assertTrue((self.db.parent / "db-update.lock").exists())
 
     def test_a_recent_check_skips_the_refresh(self) -> None:
-        (self.db / "6").mkdir(parents=True)
-        (self.db / "6" / "last_update_check").write_text("stamp", encoding="utf-8")
+        self.stamp(0)
         self.scan()
         self.assertEqual(self.calls(), ["scan"])
 
     def test_a_stale_check_is_refreshed(self) -> None:
-        stamp = self.db / "6" / "last_update_check"
-        stamp.parent.mkdir(parents=True)
-        stamp.write_text("stamp", encoding="utf-8")
-        old = time.time() - 25 * 3600
-        os.utime(stamp, (old, old))
+        self.stamp(25)
         self.scan()
         self.assertEqual(self.calls(), ["update", "scan"])
 
     def test_a_check_within_the_day_skips_the_refresh(self) -> None:
         # Once a day, not grype's two-hour interval: each refresh is 3.5 GB.
-        stamp = self.db / "6" / "last_update_check"
-        stamp.parent.mkdir(parents=True)
-        stamp.write_text("stamp", encoding="utf-8")
-        old = time.time() - 23 * 3600
-        os.utime(stamp, (old, old))
+        self.stamp(23)
         self.scan()
         self.assertEqual(self.calls(), ["scan"])
 
-    def test_downloads_use_a_temp_dir_beside_the_database(self) -> None:
+    def test_a_fresh_stamp_without_a_database_is_refreshed(self) -> None:
+        self.stamp(0, with_db=False)
+        self.scan()
+        self.assertEqual(self.calls(), ["update", "scan"])
+
+    def test_a_future_stamp_is_refreshed(self) -> None:
+        self.stamp(-48)
+        self.scan()
+        self.assertEqual(self.calls(), ["update", "scan"])
+
+    def test_only_the_refresh_downloads_inside_the_database_directory(self) -> None:
         # Trunk passes no TMPDIR, so grype would otherwise download to /tmp.
         self.env.pop("TMPDIR", None)
         out = self.scan()
-        expected = str(self.db.parent / "tmp")
-        self.assertEqual(out["tmpdir"], expected)
-        self.assertTrue(Path(expected).is_dir())
+        expected = str(self.db / "tmp")
         seen = Path(f"{self.log}.tmpdir").read_text(encoding="utf-8").split()
         self.assertEqual(seen, [expected])
+        self.assertIsNone(out["tmpdir"])
+
+    def test_a_cache_hit_creates_no_temp_directory(self) -> None:
+        self.stamp(0)
+        self.scan()
+        self.assertFalse((self.db / "tmp").exists())
+
+    def test_a_linked_temp_directory_skips_the_refresh_but_still_scans(self) -> None:
+        elsewhere = self.db.parent.parent / "elsewhere"
+        elsewhere.mkdir()
+        self.db.mkdir(parents=True)
+        (self.db / "tmp").symlink_to(elsewhere)
+        result = subprocess.run(  # nosec B603 -- argv built from plugin.yaml.
+            self.argv("package-lock.json"),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+            env=self.env,
+        )
+        self.assertEqual(self.calls(), ["scan"])
+        self.assertIn("refresh skipped", result.stderr)
 
     def test_concurrent_scans_download_once(self) -> None:
         # The failure this prevents: every concurrent scan downloading its
