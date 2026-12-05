@@ -80,9 +80,9 @@ lint:
     # grype's downloader falls back to /tmp, on the system disk. An interrupted
     # refresh left its 205 MB archive there, where nothing cleans it: 35 of
     # them, 6.6 GB, between 1 and 4 December 2026. Only the refresh gets
-    # TMPDIR=`db/tmp`, created with os.mkdir under the lock and used only if
-    # it is a real directory (not a link) on the same device as `db` and not a
-    # mount point; otherwise the refresh is skipped with a message rather than
+    # TMPDIR=`db/.staging`, created with os.mkdir under the lock and used only
+    # if it is a real directory (not a link) on the same device as `db` and not
+    # a mount point (the dot keeps it out of the db/*/last_update_check glob); otherwise the refresh is skipped with a message rather than
     # falling back to /tmp. The scan keeps the caller's TMPDIR. No error in the
     # refresh stops the scan, and a failed refresh is reported. The shim
     # deletes nothing: leftovers stay on the database's volume for Keeper.
@@ -114,7 +114,7 @@ lint:
             due = lambda: time.time() - max([os.path.getmtime(p) for p in glob.glob(os.path.join(db, "*", "last_update_check"))] or [0]) > 7200;
             exec(chr(10).join([
             """def staging():""",
-            """ tmp = os.path.join(db, "tmp")""",
+            """ tmp = os.path.join(db, ".staging")""",
             """ try:""",
             """  os.mkdir(tmp)""",
             """ except FileExistsError:""",
@@ -134,7 +134,7 @@ lint:
             """    return""",
             """   tmp = staging()""",
             """   if tmp is None:""",
-            """    return print("grype: database refresh skipped: " + os.path.join(db, "tmp") + " is not a plain directory on the database volume", file=sys.stderr)""",
+            """    return print("grype: database refresh skipped: " + os.path.join(db, ".staging") + " is not a plain directory on the database volume", file=sys.stderr)""",
             """   r = subprocess.run(["grype", "db", "update", "--quiet"], stdout=sys.stderr, env=dict(os.environ, TMPDIR=tmp), pass_fds=[lock.fileno()], start_new_session=True, check=False)""",
             """   if r.returncode:""",
             """    print("grype: database refresh failed with exit code " + str(r.returncode) + "; scanning with the database on disk", file=sys.stderr)""",

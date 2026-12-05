@@ -254,13 +254,21 @@ class GrypeRefreshTests(unittest.TestCase):
         # Trunk passes no TMPDIR, so grype would otherwise download to /tmp.
         self.env.pop("TMPDIR", None)
         out = self.scan()
-        self.assertEqual(self.tmpdirs(), [str(self.db / "tmp")])
+        self.assertEqual(self.tmpdirs(), [str(self.db / ".staging")])
         self.assertIsNone(out["tmpdir"])
+
+    def test_a_fresh_marker_in_staging_cannot_suppress_a_due_refresh(self) -> None:
+        self.stamp(3)
+        staging = self.db / ".staging"
+        staging.mkdir()
+        (staging / "last_update_check").write_text("stamp", encoding="utf-8")
+        self.scan()
+        self.assertEqual(self.calls(), ["update", "scan"])
 
     def test_a_cache_hit_creates_and_opens_nothing(self) -> None:
         self.stamp(0)
         self.scan()
-        self.assertFalse((self.db / "tmp").exists())
+        self.assertFalse((self.db / ".staging").exists())
         self.assertFalse((self.db.parent / "db-update.lock").exists())
 
     def test_no_external_tools_are_needed_besides_grype(self) -> None:
@@ -289,7 +297,7 @@ class GrypeRefreshTests(unittest.TestCase):
 
     def test_a_file_at_the_temp_path_skips_the_refresh_but_still_scans(self) -> None:
         self.stamp(3)
-        (self.db / "tmp").write_text("not a directory", encoding="utf-8")
+        (self.db / ".staging").write_text("not a directory", encoding="utf-8")
         result = self.run_shim()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("refresh skipped", result.stderr)
@@ -301,7 +309,7 @@ class GrypeRefreshTests(unittest.TestCase):
         self.stamp(3)
         elsewhere = self.db.parent.parent / "elsewhere"
         elsewhere.mkdir()
-        (self.db / "tmp").symlink_to(elsewhere)
+        (self.db / ".staging").symlink_to(elsewhere)
         result = self.run_shim()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), ["scan"])
@@ -309,7 +317,7 @@ class GrypeRefreshTests(unittest.TestCase):
 
     def test_a_dangling_link_at_the_temp_path_skips_the_refresh(self) -> None:
         self.stamp(3)
-        (self.db / "tmp").symlink_to(self.db.parent / "missing")
+        (self.db / ".staging").symlink_to(self.db.parent / "missing")
         result = self.run_shim()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), ["scan"])
@@ -320,7 +328,7 @@ class GrypeRefreshTests(unittest.TestCase):
         self.db.parent.rmdir()
         self.scan()
         self.assertEqual(self.calls(), ["update", "scan"])
-        self.assertEqual(self.tmpdirs(), [str(self.db / "tmp")])
+        self.assertEqual(self.tmpdirs(), [str(self.db / ".staging")])
 
     def test_a_refresh_error_never_stops_the_scan(self) -> None:
         self.stamp(3)
