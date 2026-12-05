@@ -84,8 +84,8 @@ lint:
     # keeps the caller's TMPDIR. If `db/tmp` cannot be made a plain directory
     # (a link, a file, a mount point, no permission or space), the refresh is
     # skipped with a message rather than falling back to /tmp, and the scan
-    # uses the database it has. A failed refresh is reported, not hidden. The shim deletes nothing: leftovers stay on the
-    # database's volume for Keeper.
+    # uses the database it has. A failed refresh is reported, not hidden. The
+    # shim deletes nothing: leftovers stay on the database's volume for Keeper.
     #
     # The update runs in its own session and holds the lock itself, so when
     # Trunk kills a job mid-download, the download still finishes, and no
