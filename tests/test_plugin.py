@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess  # nosec B404 -- runs the shim under test with a fixed argv.
 import sys
 import tempfile
@@ -125,6 +126,8 @@ if sys.argv[1:3] == ["db", "update"]:
         handle.write("update\\n")
     with open(log + ".tmpdir", "a", encoding="utf-8") as handle:
         handle.write(os.environ.get("TMPDIR", "") + "\\n")
+    with open(os.path.join(os.environ["TMPDIR"], "download.part"), "w") as handle:
+        handle.write("partial")
     print("update noise")
     time.sleep(float(os.environ.get("FAKE_GRYPE_UPDATE_SECONDS", "0.5")))
     if os.environ.get("FAKE_GRYPE_UPDATE_FAILS"):
@@ -191,15 +194,24 @@ class GrypeRefreshTests(unittest.TestCase):
         return argv
 
     def run_shim(
-        self, target: str = "package-lock.json"
+        self,
+        target: str = "package-lock.json",
+        umask: int = 0o022,
+        patch: str = "",
     ) -> subprocess.CompletedProcess:
+        argv = self.argv(target)
+        if patch:
+            # Stand-ins for what a test cannot arrange unprivileged (another
+            # owner, a mount point), applied before the shim's own code runs.
+            argv[3] = "import os, os.path; " + patch + "; " + argv[3]
         return subprocess.run(  # nosec B603 -- argv built from plugin.yaml.
-            self.argv(target),
+            argv,
             capture_output=True,
             text=True,
             check=False,
             timeout=30,
             env=self.env,
+            umask=umask,
         )
 
     def scan(self, target: str = "package-lock.json") -> dict:
@@ -211,7 +223,7 @@ class GrypeRefreshTests(unittest.TestCase):
         path = Path(f"{self.log}.tmpdir")
         if not path.exists():
             return []
-        return path.read_text(encoding="utf-8").split()
+        return path.read_text(encoding="utf-8").splitlines()
 
     def stamp(self, hours_ago: float, with_db: bool = True) -> None:
         schema = self.db / "6"
@@ -264,6 +276,52 @@ class GrypeRefreshTests(unittest.TestCase):
         (staging / "last_update_check").write_text("stamp", encoding="utf-8")
         self.scan()
         self.assertEqual(self.calls(), ["update", "scan"])
+
+    def test_staging_is_private_whatever_the_umask(self) -> None:
+        for umask in (0o022, 0o002, 0o000):
+            with self.subTest(umask=oct(umask)):
+                self.setUp()
+                result = self.run_shim(umask=umask)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.calls(), ["update", "scan"])
+                staging = self.db / ".staging"
+                self.assertEqual(stat.S_IMODE(staging.lstat().st_mode), 0o700)
+                self.assertTrue((staging / "download.part").is_file())
+
+    def test_a_shared_writable_staging_dir_skips_the_refresh_but_still_scans(
+        self,
+    ) -> None:
+        self.stamp(3)
+        staging = self.db / ".staging"
+        staging.mkdir()
+        staging.chmod(0o770)
+        result = self.run_shim()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("refresh skipped", result.stderr)
+        self.assertEqual(self.calls(), ["scan"])
+        # Reuse never changes a directory it did not create.
+        self.assertEqual(stat.S_IMODE(staging.lstat().st_mode), 0o770)
+
+    def test_a_staging_dir_owned_by_another_user_skips_the_refresh(self) -> None:
+        self.stamp(3)
+        (self.db / ".staging").mkdir(mode=0o700)
+        result = self.run_shim(patch="os.geteuid = lambda: os.getuid() + 1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("owned by this user", result.stderr)
+        self.assertEqual(self.calls(), ["scan"])
+
+    def test_a_mount_point_at_the_staging_path_skips_the_refresh(self) -> None:
+        self.stamp(3)
+        result = self.run_shim(patch="os.path.ismount = lambda p: True")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("refresh skipped", result.stderr)
+        self.assertEqual(self.calls(), ["scan"])
+
+    def test_the_scan_keeps_the_callers_tmpdir(self) -> None:
+        self.env["TMPDIR"] = str(self.db.parent.parent / "caller tmp")
+        out = self.scan()
+        self.assertEqual(out["tmpdir"], self.env["TMPDIR"])
+        self.assertEqual(self.tmpdirs(), [str(self.db / ".staging")])
 
     def test_a_cache_hit_creates_and_opens_nothing(self) -> None:
         self.stamp(0)
