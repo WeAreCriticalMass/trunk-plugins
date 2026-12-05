@@ -228,12 +228,25 @@ class GrypeRefreshTests(unittest.TestCase):
     def stamp(self, hours_ago: float, with_db: bool = True) -> None:
         schema = self.db / "6"
         schema.mkdir(parents=True, exist_ok=True)
+        # A provisioned cache is private, whatever the test runner's umask.
+        self.db.chmod(0o700)
         if with_db:
             (schema / "vulnerability.db").write_text("db", encoding="utf-8")
         stamp = schema / "last_update_check"
         stamp.write_text("stamp", encoding="utf-8")
         when = time.time() - hours_ago * 3600
         os.utime(stamp, (when, when))
+
+    @staticmethod
+    def age(path: Path, hours: float) -> None:
+        when = time.time() - hours * 3600
+        os.utime(path, (when, when), follow_symlinks=False)
+
+    def staged(self) -> Path:
+        staging = self.db / ".staging"
+        staging.mkdir(mode=0o700)
+        staging.chmod(0o700)
+        return staging
 
     def calls(self) -> list[str]:
         if not self.log.exists():
@@ -346,6 +359,94 @@ class GrypeRefreshTests(unittest.TestCase):
         self.assertEqual(out["tmpdir"], self.env["TMPDIR"])
         self.assertEqual(self.tmpdirs(), [str(self.db / ".staging")])
 
+    def test_a_fresh_cache_is_private_whatever_the_umask(self) -> None:
+        # Nothing exists yet: the shim creates db, the lock and staging.
+        for umask in (0o000, 0o002, 0o022, 0o477, 0o777):
+            with self.subTest(umask=oct(umask)):
+                self.setUp()
+                self.log.touch()
+                Path(f"{self.log}.tmpdir").touch()
+                self.run_shim(umask=umask)
+                self.assertEqual(self.calls()[:1], ["update"])
+                for path, mode in (
+                    (self.db, 0o700),
+                    (self.db / ".staging", 0o700),
+                    (self.db.parent / "db-update.lock", 0o600),
+                ):
+                    self.assertEqual(stat.S_IMODE(path.lstat().st_mode), mode, path)
+
+    def test_a_link_at_the_database_path_skips_the_refresh(self) -> None:
+        real = self.db.parent / "real-db"
+        real.mkdir(mode=0o700)
+        self.db.symlink_to(real)
+        self.stamp(3)
+        result = self.run_shim()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("refresh skipped", result.stderr)
+        self.assertEqual(self.calls(), ["scan"])
+        self.assertFalse((real / ".staging").exists())
+
+    def test_a_shared_writable_database_dir_skips_the_refresh(self) -> None:
+        self.stamp(3)
+        self.db.chmod(0o775)
+        result = self.run_shim()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("refresh skipped", result.stderr)
+        self.assertEqual(self.calls(), ["scan"])
+        self.assertFalse((self.db / ".staging").exists())
+        self.assertEqual(stat.S_IMODE(self.db.lstat().st_mode), 0o775)
+
+    def test_old_leftovers_in_staging_are_pruned_and_fresh_ones_kept(self) -> None:
+        self.stamp(3)
+        staging = self.staged()
+        outside = self.db.parent.parent / "outside"
+        outside.mkdir()
+        (outside / "keep").write_text("keep", encoding="utf-8")
+        old = staging / "grype-db-download111"
+        (old / "nested").mkdir(parents=True)
+        (old / "nested" / "vulnerability.db").write_text("x", encoding="utf-8")
+        (old / "into-outside").symlink_to(outside)
+        self.age(old / "nested", 48)
+        self.age(old, 48)
+        old_link = staging / "old-link"
+        old_link.symlink_to(outside)
+        self.age(old_link, 48)
+        fresh = staging / "grype-db-download222"
+        fresh.mkdir()
+        self.age(fresh, 1)
+        result = self.run_shim()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("removed 2 download leftover(s)", result.stderr)
+        self.assertEqual(self.calls(), ["update", "scan"])
+        self.assertFalse(old.exists())
+        self.assertFalse(old_link.is_symlink())
+        self.assertTrue(fresh.is_dir())
+        # Links were removed, never followed.
+        self.assertEqual((outside / "keep").read_text(encoding="utf-8"), "keep")
+
+    def test_nothing_is_pruned_without_a_due_refresh(self) -> None:
+        self.stamp(0)
+        staging = self.staged()
+        old = staging / "grype-db-download333"
+        old.mkdir()
+        self.age(old, 48)
+        self.scan()
+        self.assertTrue(old.is_dir())
+
+    def test_a_prune_error_still_refreshes_and_scans(self) -> None:
+        self.stamp(3)
+        staging = self.staged()
+        old = staging / "grype-db-download444"
+        old.mkdir()
+        (old / "part").write_text("x", encoding="utf-8")
+        self.age(old, 48)
+        result = self.run_shim(
+            patch="os.unlink = lambda *a, **k: (_ for _ in ()).throw(PermissionError(13, a[0]))"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("pruning .staging skipped", result.stderr)
+        self.assertEqual(self.calls(), ["update", "scan"])
+
     def test_a_cache_hit_creates_and_opens_nothing(self) -> None:
         self.stamp(0)
         self.scan()
@@ -390,17 +491,23 @@ class GrypeRefreshTests(unittest.TestCase):
         self.stamp(3)
         elsewhere = self.db.parent.parent / "elsewhere"
         elsewhere.mkdir()
+        old = elsewhere / "grype-db-download1"
+        old.write_text("partial", encoding="utf-8")
+        self.age(old, 48)
         (self.db / ".staging").symlink_to(elsewhere)
         result = self.run_shim()
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("refresh skipped", result.stderr)
         self.assertEqual(self.calls(), ["scan"])
-        self.assertEqual(list(elsewhere.iterdir()), [])
+        # Neither written to nor pruned through the link.
+        self.assertEqual([p.name for p in elsewhere.iterdir()], [old.name])
 
     def test_a_dangling_link_at_the_temp_path_skips_the_refresh(self) -> None:
         self.stamp(3)
         (self.db / ".staging").symlink_to(self.db.parent / "missing")
         result = self.run_shim()
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("refresh skipped", result.stderr)
         self.assertEqual(self.calls(), ["scan"])
         self.assertFalse((self.db.parent / "missing").exists())
 

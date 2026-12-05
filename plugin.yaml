@@ -81,16 +81,25 @@ lint:
     # refresh left its 205 MB archive there, where nothing cleans it: 35 of
     # them, 6.6 GB, between 1 and 4 December 2026. Only the refresh gets
     # TMPDIR=`db/.staging` (the dot keeps it out of the
-    # db/*/last_update_check glob). It is created under the lock with mode
-    # 0700 under a temporary umask of 077, so the caller's umask can neither
-    # widen nor narrow it, and is never chmodded afterwards. It is used only if
-    # it is a real directory (not a link) on the same device as `db`, not a
-    # mount point, owned and writable by the current user, and writable by no
-    # one else. Otherwise the refresh is skipped with a message rather than
-    # falling back to /tmp; a cache shared by several users therefore skips
-    # its refresh until per-user staging exists. The scan keeps the caller's TMPDIR. No error in the
-    # refresh stops the scan, and a failed refresh is reported. The shim
-    # deletes nothing: leftovers stay on the database's volume for Keeper.
+    # db/*/last_update_check glob). Under the lock, `db` (and the lock file)
+    # are created under a temporary umask of 077, then `db` must be a real
+    # directory (not a link) on the same device as its parent, not a mount
+    # point, owned and writable by the current user and writable by no one
+    # else. `.staging` is created relative to the opened `db` the same way,
+    # never chmodded afterwards, and must pass the same checks on the same
+    # device as `db`. If either fails, the refresh is skipped with a message
+    # rather than falling back to /tmp; a cache shared by several users
+    # therefore skips its refresh until per-user staging exists. The scan keeps
+    # the caller's TMPDIR. No error in the refresh stops the scan, and a failed
+    # refresh is reported.
+    #
+    # Before each refresh, entries in `.staging` older than 24 hours are
+    # removed: leftovers of interrupted downloads. Holding the lock proves no
+    # updater is using them (every updater inherits the lock and holds it until
+    # it exits). Removal goes through directory descriptors opened without
+    # following links, never leaves `.staging` or its device, and unlinks
+    # links rather than following them. A pruning error is reported and the
+    # refresh goes ahead.
     # The refresh code is a list of lines joined by exec, so it needs no
     # backslashes or single quotes inside the shell-quoted command, and
     # `python3 -I` keeps the checkout's modules off the import path.
@@ -118,38 +127,87 @@ lint:
             db = os.environ["GRYPE_DB_CACHE_DIR"];
             due = lambda: time.time() - max([os.path.getmtime(p) for p in glob.glob(os.path.join(db, "*", "last_update_check"))] or [0]) > 7200;
             exec(chr(10).join([
-            """def staging():""",
-            """ tmp = os.path.join(db, ".staging")""",
-            """ mask = os.umask(0o077)""",
+            """def skip(p):""",
+            """ print("grype: database refresh skipped: " + p + " must be a real directory (not a link) on the cache volume, owned and writable by this user and writable by no one else", file=sys.stderr)""",
+            """def private(name, fd, dev, path):""",
             """ try:""",
-            """  os.mkdir(tmp, 0o700)""",
-            """ except FileExistsError:""",
-            """  pass""",
-            """ finally:""",
-            """  os.umask(mask)""",
-            """ try:""",
-            """  fd = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)""",
+            """  d = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)""",
             """ except OSError:""",
             """  return None""",
-            """ try:""",
-            """  s = os.fstat(fd)""",
-            """ finally:""",
-            """  os.close(fd)""",
-            """ if stat.S_ISDIR(s.st_mode) and os.path.samestat(os.lstat(tmp), s) and s.st_uid == os.geteuid() and not s.st_mode & 0o022 and s.st_dev == os.stat(db).st_dev and not os.path.ismount(tmp) and os.access(tmp, os.W_OK | os.X_OK):""",
-            """  return tmp""",
+            """ s = os.fstat(d)""",
+            """ eff = os.access in os.supports_effective_ids""",
+            """ if stat.S_ISDIR(s.st_mode) and os.path.samestat(os.stat(name, dir_fd=fd, follow_symlinks=False), s) and s.st_uid == os.geteuid() and not s.st_mode & 0o022 and s.st_dev == dev and not os.path.ismount(path) and os.access(name, os.W_OK | os.X_OK, dir_fd=fd, effective_ids=eff):""",
+            """  return d""",
+            """ os.close(d)""",
             """ return None""",
+            """def gone(fd, name, dev, depth):""",
+            """ s = os.stat(name, dir_fd=fd, follow_symlinks=False)""",
+            """ if not stat.S_ISDIR(s.st_mode):""",
+            """  return os.unlink(name, dir_fd=fd)""",
+            """ if s.st_dev != dev or depth > 16:""",
+            """  raise OSError("will not descend into " + name)""",
+            """ c = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)""",
+            """ try:""",
+            """  if not os.path.samestat(os.fstat(c), s):""",
+            """   raise OSError(name + " changed while pruning")""",
+            """  with os.scandir(c) as it:""",
+            """   names = [e.name for e in it]""",
+            """  for n in names:""",
+            """   gone(c, n, dev, depth + 1)""",
+            """ finally:""",
+            """  os.close(c)""",
+            """ os.rmdir(name, dir_fd=fd)""",
+            """def prune(fd, dev):""",
+            """ cut = time.time() - 86400""",
+            """ with os.scandir(fd) as it:""",
+            """  old = [e.name for e in it if e.stat(follow_symlinks=False).st_mtime < cut]""",
+            """ for n in old:""",
+            """  gone(fd, n, dev, 0)""",
+            """ if old:""",
+            """  print("grype: removed " + str(len(old)) + " download leftover(s) older than 24 hours from .staging", file=sys.stderr)""",
+            """def staging():""",
+            """ tmp = os.path.join(db, ".staging")""",
+            """ dfd = private(db, None, os.stat(os.path.dirname(os.path.normpath(db))).st_dev, db)""",
+            """ if dfd is None:""",
+            """  return skip(db)""",
+            """ try:""",
+            """  dev = os.fstat(dfd).st_dev""",
+            """  mask = os.umask(0o077)""",
+            """  try:""",
+            """   os.mkdir(".staging", 0o700, dir_fd=dfd)""",
+            """  except FileExistsError:""",
+            """   pass""",
+            """  finally:""",
+            """   os.umask(mask)""",
+            """  sfd = private(".staging", dfd, dev, tmp)""",
+            """ finally:""",
+            """  os.close(dfd)""",
+            """ if sfd is None:""",
+            """  return skip(tmp)""",
+            """ try:""",
+            """  prune(sfd, dev)""",
+            """ except Exception as e:""",
+            """  print("grype: pruning .staging skipped: " + type(e).__name__ + ": " + str(e), file=sys.stderr)""",
+            """ finally:""",
+            """  os.close(sfd)""",
+            """ return tmp""",
             """def refresh():""",
             """ try:""",
             """  if not due():""",
             """   return""",
-            """  os.makedirs(db, exist_ok=True)""",
-            """  with open(os.path.join(os.path.dirname(os.path.normpath(db)), "db-update.lock"), "a", encoding="utf-8") as lock:""",
+            """  mask = os.umask(0o077)""",
+            """  try:""",
+            """   os.makedirs(db, 0o700, exist_ok=True)""",
+            """   lock = open(os.path.join(os.path.dirname(os.path.normpath(db)), "db-update.lock"), "a", encoding="utf-8")""",
+            """  finally:""",
+            """   os.umask(mask)""",
+            """  with lock:""",
             """   fcntl.flock(lock, fcntl.LOCK_EX)""",
             """   if not due():""",
             """    return""",
             """   tmp = staging()""",
             """   if tmp is None:""",
-            """    return print("grype: database refresh skipped: " + os.path.join(db, ".staging") + " must be a real directory (not a link) on the database volume, owned and writable by this user and writable by no one else", file=sys.stderr)""",
+            """    return""",
             """   r = subprocess.run(["grype", "db", "update", "--quiet"], stdout=sys.stderr, env=dict(os.environ, TMPDIR=tmp), pass_fds=[lock.fileno()], start_new_session=True, check=False)""",
             """   if r.returncode:""",
             """    print("grype: database refresh failed with exit code " + str(r.returncode) + "; scanning with the database on disk", file=sys.stderr)""",
