@@ -79,13 +79,20 @@ lint:
     # with only the environment its definition names, so TMPDIR is unset and
     # grype's downloader falls back to /tmp, on the system disk. An interrupted
     # refresh left its 205 MB archive there, where nothing cleans it: 35 of
-    # them, 6.6 GB, between 1 and 4 December 2026. Only the refresh gets
-    # TMPDIR=`db/tmp`, created under the lock and never raising; the scan
-    # keeps the caller's TMPDIR. If `db/tmp` cannot be made a plain directory
-    # (a link, a file, a mount point, no permission or space), the refresh is
-    # skipped with a message rather than falling back to /tmp, and the scan
-    # uses the database it has. A failed refresh is reported, not hidden. The
-    # shim deletes nothing: leftovers stay on the database's volume for Keeper.
+    # them, 6.6 GB, between 1 and 4 December 2026. Only the refresh gets a
+    # TMPDIR: `db/tmp`, or a fresh `db/tmp-*` when `db/tmp` is not a writable
+    # plain directory, so a cold cache can still bootstrap. Either is used only
+    # if it is a real directory (not a link), on the same device as `db` and
+    # `grype-shared`, resolves to where it should, and is not a mount point
+    # (checked against /proc/self/mountinfo too, for bind mounts); otherwise
+    # the refresh is skipped. The cache root `grype-shared` is never created:
+    # if it is missing (an unmounted cache drive, or a link to one), nothing
+    # is written and no download starts, so nothing hides under an empty
+    # mount point. The refresh is wrapped so no error in it stops the scan,
+    # and a failed refresh is reported. The shim deletes nothing: leftovers
+    # stay on the database's volume for Keeper. The refresh code is a list of
+    # lines joined by exec, so it needs no backslashes or single quotes inside
+    # the shell-quoted command.
     #
     # The update runs in its own session and holds the lock itself, so when
     # Trunk kills a job mid-download, the download still finishes, and no
@@ -106,15 +113,53 @@ lint:
       commands:
         - name: fs-vuln
           run: >-
-            python3 -c 'import fcntl, glob, os, subprocess, sys, time;
+            python3 -c 'import fcntl, glob, os, stat, subprocess, sys, tempfile, time;
             db = os.environ["GRYPE_DB_CACHE_DIR"];
+            shared = os.path.dirname(os.path.normpath(db));
             due = lambda: time.time() - max([os.path.getmtime(p) for p in glob.glob(os.path.join(db, "*", "last_update_check"))] or [0]) > 7200;
-            os.makedirs(db, exist_ok=True);
-            tmp = os.path.join(db, "tmp");
-            plain = lambda: os.path.isdir(tmp) and not os.path.islink(tmp) and not os.path.ismount(tmp);
-            lock = open(os.path.join(os.path.dirname(os.path.normpath(db)), "db-update.lock"), "a");
-            due() and (fcntl.flock(lock, fcntl.LOCK_EX), due() and (os.path.lexists(tmp) or subprocess.run(["mkdir", tmp], stderr=subprocess.DEVNULL, check=False), ((r := subprocess.run(["grype", "db", "update", "--quiet"], stdout=sys.stderr, env=dict(os.environ, TMPDIR=tmp), pass_fds=[lock.fileno()], start_new_session=True, check=False)).returncode and print("grype: database refresh failed with exit code " + str(r.returncode) + "; scanning with the database on disk", file=sys.stderr)) if plain() else print("grype: database refresh skipped: " + tmp + " is not a plain directory on the database volume", file=sys.stderr)));
-            lock.close();
+            exec(chr(10).join([
+            """def mounted(p):""",
+            """ if os.path.ismount(p):""",
+            """  return True""",
+            """ try:""",
+            """  with open("/proc/self/mountinfo", encoding="utf-8") as f:""",
+            """   return any(line.split()[4] == p for line in f)""",
+            """ except OSError:""",
+            """  return False""",
+            """def plain(p):""",
+            """ s = os.lstat(p)""",
+            """ return stat.S_ISDIR(s.st_mode) and s.st_dev == os.stat(db).st_dev == os.stat(shared).st_dev and os.path.realpath(p) == os.path.join(os.path.realpath(db), os.path.basename(p)) and not mounted(os.path.realpath(p)) and not mounted(os.path.realpath(db)) and os.access(p, os.W_OK)""",
+            """def staging():""",
+            """ tmp = os.path.join(db, "tmp")""",
+            """ try:""",
+            """  os.mkdir(tmp)""",
+            """ except OSError:""",
+            """  pass""",
+            """ if os.path.lexists(tmp) and plain(tmp):""",
+            """  return tmp""",
+            """ alt = tempfile.mkdtemp(prefix="tmp-", dir=db)""",
+            """ return alt if plain(alt) else None""",
+            """def refresh():""",
+            """ try:""",
+            """  if not due():""",
+            """   return""",
+            """  if not os.path.isdir(shared):""",
+            """   return print("grype: database refresh skipped: " + shared + " does not exist; is the cache drive mounted?", file=sys.stderr)""",
+            """  os.makedirs(db, exist_ok=True)""",
+            """  with open(os.path.join(shared, "db-update.lock"), "a", encoding="utf-8") as lock:""",
+            """   fcntl.flock(lock, fcntl.LOCK_EX)""",
+            """   if not due():""",
+            """    return""",
+            """   tmp = staging()""",
+            """   if tmp is None:""",
+            """    return print("grype: database refresh skipped: no staging directory on the database volume", file=sys.stderr)""",
+            """   r = subprocess.run(["grype", "db", "update", "--quiet"], stdout=sys.stderr, env=dict(os.environ, TMPDIR=tmp), pass_fds=[lock.fileno()], start_new_session=True, check=False)""",
+            """   if r.returncode:""",
+            """    print("grype: database refresh failed with exit code " + str(r.returncode) + "; scanning with the database on disk", file=sys.stderr)""",
+            """ except Exception as e:""",
+            """  print("grype: database refresh skipped: " + type(e).__name__ + ": " + str(e), file=sys.stderr)""",
+            """refresh()""",
+            ]));
             os.environ["GRYPE_DB_AUTO_UPDATE"] = "false";
             os.execvp("grype", ["grype", "file:" + sys.argv[1], "-o", "sarif", "--quiet"])'
             ${target}
