@@ -122,6 +122,8 @@ log = os.environ["FAKE_GRYPE_LOG"]
 if sys.argv[1:3] == ["db", "update"]:
     with open(log, "a", encoding="utf-8") as handle:
         handle.write("update\\n")
+    with open(log + ".tmpdir", "a", encoding="utf-8") as handle:
+        handle.write(os.environ.get("TMPDIR", "") + "\\n")
     print("update noise")
     time.sleep(float(os.environ.get("FAKE_GRYPE_UPDATE_SECONDS", "0.5")))
     if os.environ.get("FAKE_GRYPE_UPDATE_FAILS"):
@@ -135,6 +137,7 @@ with open(log, "a", encoding="utf-8") as handle:
 print(json.dumps({
     "argv": sys.argv[1:],
     "auto_update": os.environ.get("GRYPE_DB_AUTO_UPDATE"),
+    "tmpdir": os.environ.get("TMPDIR"),
 }))
 """
 
@@ -218,10 +221,30 @@ class GrypeRefreshTests(unittest.TestCase):
         stamp = self.db / "6" / "last_update_check"
         stamp.parent.mkdir(parents=True)
         stamp.write_text("stamp", encoding="utf-8")
-        old = time.time() - 3 * 3600
+        old = time.time() - 25 * 3600
         os.utime(stamp, (old, old))
         self.scan()
         self.assertEqual(self.calls(), ["update", "scan"])
+
+    def test_a_check_within_the_day_skips_the_refresh(self) -> None:
+        # Once a day, not grype's two-hour interval: each refresh is 3.5 GB.
+        stamp = self.db / "6" / "last_update_check"
+        stamp.parent.mkdir(parents=True)
+        stamp.write_text("stamp", encoding="utf-8")
+        old = time.time() - 23 * 3600
+        os.utime(stamp, (old, old))
+        self.scan()
+        self.assertEqual(self.calls(), ["scan"])
+
+    def test_downloads_use_a_temp_dir_beside_the_database(self) -> None:
+        # Trunk passes no TMPDIR, so grype would otherwise download to /tmp.
+        self.env.pop("TMPDIR", None)
+        out = self.scan()
+        expected = str(self.db.parent / "tmp")
+        self.assertEqual(out["tmpdir"], expected)
+        self.assertTrue(Path(expected).is_dir())
+        seen = Path(f"{self.log}.tmpdir").read_text(encoding="utf-8").split()
+        self.assertEqual(seen, [expected])
 
     def test_concurrent_scans_download_once(self) -> None:
         # The failure this prevents: every concurrent scan downloading its
