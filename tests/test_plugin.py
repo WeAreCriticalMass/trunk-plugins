@@ -198,6 +198,7 @@ class GrypeRefreshTests(unittest.TestCase):
         target: str = "package-lock.json",
         umask: int = 0o022,
         patch: str = "",
+        cwd: Path | None = None,
     ) -> subprocess.CompletedProcess:
         argv = self.argv(target)
         if patch:
@@ -212,6 +213,7 @@ class GrypeRefreshTests(unittest.TestCase):
             timeout=30,
             env=self.env,
             umask=umask,
+            cwd=cwd,
         )
 
     def scan(self, target: str = "package-lock.json") -> dict:
@@ -346,11 +348,16 @@ class GrypeRefreshTests(unittest.TestCase):
         self.assertEqual(self.calls(), ["scan"])
         self.assertEqual(stat.S_IMODE(staging.lstat().st_mode), 0o500)
 
-    def test_a_mount_point_at_the_staging_path_skips_the_refresh(self) -> None:
+    def test_a_mount_point_skips_the_refresh(self) -> None:
+        # Every directory looks like the root of its own mount.
         self.stamp(3)
-        result = self.run_shim(patch="os.path.ismount = lambda p: True")
+        patch = (
+            "_s = os.stat; os.stat = lambda p, *a, **k: (lambda r: os.stat_result("
+            '(r[0], r[1], r[2] + 1) + tuple(r[3:10])) if p == ".." else r)(_s(p, *a, **k))'
+        )
+        result = self.run_shim(patch=patch)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("refresh skipped", result.stderr)
+        self.assertIn("is a mount point", result.stderr)
         self.assertEqual(self.calls(), ["scan"])
 
     def test_the_scan_keeps_the_callers_tmpdir(self) -> None:
@@ -366,8 +373,13 @@ class GrypeRefreshTests(unittest.TestCase):
                 self.setUp()
                 self.log.touch()
                 Path(f"{self.log}.tmpdir").touch()
-                self.run_shim(umask=umask)
+                result = self.run_shim(umask=umask)
                 self.assertEqual(self.calls()[:1], ["update"])
+                if umask & 0o700 == 0:
+                    # Under 477 and 777 the fake updater itself cannot write
+                    # its database; the shim's own part is checked below.
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(self.calls(), ["update", "scan"])
                 for path, mode in (
                     (self.db, 0o700),
                     (self.db / ".staging", 0o700),
@@ -444,8 +456,103 @@ class GrypeRefreshTests(unittest.TestCase):
             patch="os.unlink = lambda *a, **k: (_ for _ in ()).throw(PermissionError(13, a[0]))"
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("pruning .staging skipped", result.stderr)
+        self.assertIn("could not remove 1 leftover(s)", result.stderr)
         self.assertEqual(self.calls(), ["update", "scan"])
+
+    def test_a_trailing_slash_never_lets_a_linked_database_dir_through(
+        self,
+    ) -> None:
+        for suffix in ("/", "/.", "//"):
+            with self.subTest(suffix=suffix):
+                self.setUp()
+                real = self.db.parent / "real-db"
+                (real / "6").mkdir(parents=True)
+                real.chmod(0o700)
+                (real / "6" / "vulnerability.db").write_text("db", encoding="utf-8")
+                stale = real / "6" / "last_update_check"
+                stale.write_text("stamp", encoding="utf-8")
+                self.age(stale, 3)
+                staging = real / ".staging"
+                staging.mkdir(mode=0o700)
+                old = staging / "grype-db-download1"
+                old.mkdir()
+                self.age(old, 48)
+                self.db.symlink_to(real)
+                self.env["GRYPE_DB_CACHE_DIR"] = str(self.db) + suffix
+                result = self.run_shim()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("refresh skipped", result.stderr)
+                self.assertEqual(self.calls(), ["scan"])
+                self.assertTrue(old.is_dir())
+
+    def test_a_dangling_link_or_file_at_the_database_path_skips_the_refresh(
+        self,
+    ) -> None:
+        for kind in ("dangling", "file"):
+            with self.subTest(kind=kind):
+                self.setUp()
+                if kind == "dangling":
+                    self.db.symlink_to(self.db.parent / "missing")
+                else:
+                    self.db.write_text("not a directory", encoding="utf-8")
+                result = self.run_shim()
+                self.assertIn("refresh skipped", result.stderr)
+                self.assertIn(str(self.db) + " cannot be opened", result.stderr)
+                self.assertFalse((self.db.parent / "missing").exists())
+
+    def test_a_relative_database_path_resolves_from_the_working_directory(
+        self,
+    ) -> None:
+        self.env["GRYPE_DB_CACHE_DIR"] = "db"
+        result = self.run_shim(cwd=self.db.parent)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), ["update", "scan"])
+        self.assertTrue((self.db / ".staging").is_dir())
+
+    def test_a_0755_database_dir_refreshes_and_0775_names_the_mode(self) -> None:
+        self.stamp(3)
+        self.db.chmod(0o755)
+        self.scan()
+        self.assertEqual(self.calls(), ["update", "scan"])
+        self.stamp(3)
+        self.db.chmod(0o775)
+        result = self.run_shim()
+        self.assertIn(
+            "is writable by group or others: mode 0o775, owner uid", result.stderr
+        )
+
+    @unittest.skipIf(os.geteuid() == 0, "root can unlink inside a 0500 directory")
+    def test_one_stuck_leftover_does_not_stop_the_others(self) -> None:
+        self.stamp(3)
+        staging = self.staged()
+        stuck = staging / "grype-db-download1"
+        (stuck / "ro").mkdir(parents=True)
+        (stuck / "ro" / "part").write_text("x", encoding="utf-8")
+        (stuck / "ro").chmod(0o500)
+        self.addCleanup((stuck / "ro").chmod, 0o700)
+        self.age(stuck / "ro", 48)
+        self.age(stuck, 48)
+        other = staging / "grype-db-download2"
+        other.mkdir()
+        self.age(other, 48)
+        result = self.run_shim()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("removed 1 download leftover(s)", result.stderr)
+        self.assertIn("could not remove 1 leftover(s)", result.stderr)
+        self.assertFalse(other.exists())
+        self.assertEqual(self.calls(), ["update", "scan"])
+
+    def test_a_lock_replaced_while_waiting_skips_the_refresh(self) -> None:
+        self.stamp(3)
+        lock = str(self.db.parent / "db-update.lock")
+        patch = (
+            "import fcntl; _f = fcntl.flock; fcntl.flock = lambda fd, op: "
+            f'(_f(fd, op), os.unlink({lock!r}), open({lock!r}, "w").close())[0]'
+        )
+        result = self.run_shim(patch=patch)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("refresh lock was replaced", result.stderr)
+        self.assertEqual(self.calls(), ["scan"])
 
     def test_a_cache_hit_creates_and_opens_nothing(self) -> None:
         self.stamp(0)
