@@ -75,6 +75,25 @@ lint:
     # GRYPE_DB_AUTO_UPDATE=false. A process that waited for the lock looks
     # again before downloading, and finds the database fresh.
     #
+    # The refresh downloads inside the database directory. Trunk runs a linter
+    # with only the environment its definition names, so TMPDIR is unset and
+    # grype's downloader falls back to /tmp, on the system disk. An interrupted
+    # refresh left its 205 MB archive there, where nothing cleans it: 35 of
+    # them, 6.6 GB, between 1 and 4 December 2026. Only the refresh gets
+    # TMPDIR=`db/.staging` (the dot keeps it out of the
+    # db/*/last_update_check glob). It is created under the lock with mode
+    # 0700, set again on the open directory so the umask cannot widen it, and
+    # used only if it is a real directory (not a link) on the same device as
+    # `db`, not a mount point, owned by the current user and writable by no
+    # one else. Otherwise the refresh is skipped with a message rather than
+    # falling back to /tmp; a cache shared by several users therefore skips
+    # its refresh until per-user staging exists. The scan keeps the caller's TMPDIR. No error in the
+    # refresh stops the scan, and a failed refresh is reported. The shim
+    # deletes nothing: leftovers stay on the database's volume for Keeper.
+    # The refresh code is a list of lines joined by exec, so it needs no
+    # backslashes or single quotes inside the shell-quoted command, and
+    # `python3 -I` keeps the checkout's modules off the import path.
+    #
     # The update runs in its own session and holds the lock itself, so when
     # Trunk kills a job mid-download, the download still finishes, and no
     # other job starts a second one meanwhile. If the update fails, the scan
@@ -94,13 +113,50 @@ lint:
       commands:
         - name: fs-vuln
           run: >-
-            python3 -c 'import fcntl, glob, os, subprocess, sys, time;
+            python3 -I -c 'import fcntl, glob, os, stat, subprocess, sys, time;
             db = os.environ["GRYPE_DB_CACHE_DIR"];
             due = lambda: time.time() - max([os.path.getmtime(p) for p in glob.glob(os.path.join(db, "*", "last_update_check"))] or [0]) > 7200;
-            os.makedirs(db, exist_ok=True);
-            lock = open(os.path.join(os.path.dirname(os.path.normpath(db)), "db-update.lock"), "a");
-            due() and (fcntl.flock(lock, fcntl.LOCK_EX), due() and subprocess.run(["grype", "db", "update", "--quiet"], stdout=sys.stderr, pass_fds=[lock.fileno()], start_new_session=True, check=False));
-            lock.close();
+            exec(chr(10).join([
+            """def staging():""",
+            """ tmp = os.path.join(db, ".staging")""",
+            """ made = False""",
+            """ try:""",
+            """  os.mkdir(tmp, 0o700)""",
+            """  made = True""",
+            """ except FileExistsError:""",
+            """  pass""",
+            """ try:""",
+            """  fd = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)""",
+            """ except OSError:""",
+            """  return None""",
+            """ try:""",
+            """  if made:""",
+            """   os.fchmod(fd, 0o700)""",
+            """  s = os.fstat(fd)""",
+            """ finally:""",
+            """  os.close(fd)""",
+            """ if stat.S_ISDIR(s.st_mode) and os.path.samestat(os.lstat(tmp), s) and s.st_uid == os.geteuid() and not s.st_mode & 0o022 and s.st_dev == os.stat(db).st_dev and not os.path.ismount(tmp):""",
+            """  return tmp""",
+            """ return None""",
+            """def refresh():""",
+            """ try:""",
+            """  if not due():""",
+            """   return""",
+            """  os.makedirs(db, exist_ok=True)""",
+            """  with open(os.path.join(os.path.dirname(os.path.normpath(db)), "db-update.lock"), "a", encoding="utf-8") as lock:""",
+            """   fcntl.flock(lock, fcntl.LOCK_EX)""",
+            """   if not due():""",
+            """    return""",
+            """   tmp = staging()""",
+            """   if tmp is None:""",
+            """    return print("grype: database refresh skipped: " + os.path.join(db, ".staging") + " must be a real directory (not a link) on the database volume, owned by this user and writable by no one else", file=sys.stderr)""",
+            """   r = subprocess.run(["grype", "db", "update", "--quiet"], stdout=sys.stderr, env=dict(os.environ, TMPDIR=tmp), pass_fds=[lock.fileno()], start_new_session=True, check=False)""",
+            """   if r.returncode:""",
+            """    print("grype: database refresh failed with exit code " + str(r.returncode) + "; scanning with the database on disk", file=sys.stderr)""",
+            """ except Exception as e:""",
+            """  print("grype: database refresh skipped: " + type(e).__name__ + ": " + str(e), file=sys.stderr)""",
+            """refresh()""",
+            ]));
             os.environ["GRYPE_DB_AUTO_UPDATE"] = "false";
             os.execvp("grype", ["grype", "file:" + sys.argv[1], "-o", "sarif", "--quiet"])'
             ${target}

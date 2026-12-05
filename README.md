@@ -50,6 +50,19 @@ folder behind. The scan now runs `grype db update` under an exclusive lock
 beside the database, only when the last check is over two hours old, and
 then scans with auto-update off. See the comment in `plugin.yaml`.
 
+**grype's refresh downloads inside the database directory (unreleased).**
+Trunk runs a linter with only the environment its definition names, so
+TMPDIR was unset and an interrupted refresh left its 205 MB archive in `/tmp`
+on the system disk, where nothing cleans it. The refresh now stages in
+`grype-shared/db/.staging`, created with mode 0700 and used only if it is a
+real directory on the database's device, not a mount point, owned by the
+current user and writable by no one else (otherwise the refresh is skipped
+with a message, and the scan still runs); the leading dot keeps it out of the freshness check's
+`db/*/last_update_check` glob, in this and older releases; the scan keeps the caller's TMPDIR. No error in the refresh stops
+the scan, and a failed refresh is reported. The fix applies only to
+repositories pinning a release that contains it; jobs on older pins still
+stage in `/tmp`.
+
 **pinact runs with double-dash flags.** Upstream's wrapper still builds
 `pinact run -format sarif`, which pinact v5 rejects, so every pull request that
 touched a workflow failed changed-file linting in repositories on pinact@5. The
