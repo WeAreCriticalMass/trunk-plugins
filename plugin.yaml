@@ -81,7 +81,10 @@ lint:
     # refresh left its 205 MB archive there, where nothing cleans it: 35 of
     # them, 6.6 GB, between 1 and 4 December 2026. Only the refresh gets
     # TMPDIR=`db/.staging` (the dot keeps it out of the
-    # db/*/last_update_check glob). GRYPE_DB_CACHE_DIR is made absolute once,
+    # db/*/last_update_check glob). GRYPE_DB_CACHE_DIR is refused (refresh
+    # skipped, scan still run) when it is empty, has a `..` segment, or names
+    # the working directory or one of its parents; otherwise it is made
+    # absolute once, inside the refresh's error handling,
     # so a trailing slash or a relative path names the same directory
     # everywhere. The parent of `db` is opened once; the lock file is opened
     # relative to it without following links and checked again after `flock`
@@ -131,7 +134,7 @@ lint:
         - name: fs-vuln
           run: >-
             python3 -I -c 'import fcntl, glob, os, stat, subprocess, sys, time;
-            db = os.path.abspath(os.environ["GRYPE_DB_CACHE_DIR"]);
+            raw = os.environ["GRYPE_DB_CACHE_DIR"]; db = None;
             due = lambda: time.time() - max([os.path.getmtime(p) for p in glob.glob(os.path.join(db, "*", "last_update_check"))] or [0]) > 7200;
             exec(chr(10).join([
             """def skip(p, why):""",
@@ -274,8 +277,21 @@ lint:
             """   print("grype: database refresh failed with exit code " + str(r.returncode) + "; scanning with the database on disk", file=sys.stderr)""",
             """ finally:""",
             """  os.close(lfd)""",
+            """def unsafe(raw):""",
+            """ if not raw:""",
+            """  return ("is empty")""",
+            """ if ".." in raw.split("/"):""",
+            """  return ("contains a .. segment")""",
+            """ a, c = os.path.realpath(raw), os.path.realpath(os.getcwd())""",
+            """ if c == a or c.startswith(a.rstrip("/") + "/"):""",
+            """  return ("is the checkout or one of its parents")""",
             """def refresh():""",
+            """ global db""",
             """ try:""",
+            """  why = unsafe(raw)""",
+            """  if why:""",
+            """   return print("grype: database refresh skipped: GRYPE_DB_CACHE_DIR " + why + "; set it to a cache directory outside the checkout", file=sys.stderr)""",
+            """  db = os.path.abspath(raw)""",
             """  if not due():""",
             """   return""",
             """  parent, leaf = os.path.split(db)""",

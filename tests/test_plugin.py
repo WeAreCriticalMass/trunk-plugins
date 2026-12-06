@@ -554,6 +554,33 @@ class GrypeRefreshTests(unittest.TestCase):
         self.assertIn("refresh lock was replaced", result.stderr)
         self.assertEqual(self.calls(), ["scan"])
 
+    def test_an_empty_or_parent_database_path_skips_the_refresh(self) -> None:
+        work = self.db.parent / "checkout"
+        staging = work / ".staging"
+        staging.mkdir(parents=True)
+        keep = staging / "keep"
+        keep.write_text("x", encoding="utf-8")
+        self.age(keep, 48)
+        for value, why in (
+            ("", "is empty"),
+            ("..", "contains a .. segment"),
+            ("./..", "contains a .. segment"),
+            ("a/../..", "contains a .. segment"),
+            (".", "is the checkout or one of its parents"),
+            (str(work.parent), "is the checkout or one of its parents"),
+        ):
+            with self.subTest(value=value):
+                self.env["GRYPE_DB_CACHE_DIR"] = value
+                before = self.calls()
+                result = self.run_shim(cwd=work)
+                # The scan still runs; the fake fails it only because these
+                # values hold no database.
+                self.assertIn("GRYPE_DB_CACHE_DIR " + why, result.stderr)
+                self.assertEqual(self.calls()[len(before) :], ["scan"])
+                self.assertTrue(keep.exists())
+                self.assertFalse((work.parent / "db-update.lock").exists())
+                self.assertFalse((work.parent.parent / "db-update.lock").exists())
+
     def test_a_cache_hit_creates_and_opens_nothing(self) -> None:
         self.stamp(0)
         self.scan()

@@ -61,7 +61,8 @@ point, owned and writable by the current user, and writable by no one else;
 otherwise the refresh is skipped with a message giving the path, the reason,
 its mode and its owner, and the scan still runs. `GRYPE_DB_CACHE_DIR` is made
 absolute first, so a trailing slash or a relative path cannot slip a link
-past the check. The leading dot keeps staging out of the freshness check's
+past the check; a value that is empty, has a `..` segment, or names the
+working directory or one of its parents is refused and the refresh skipped. The leading dot keeps staging out of the freshness check's
 `db/*/last_update_check` glob, in this and older releases. Before each refresh
 the shim removes entries in `.staging` older than 24 hours, the leftovers of
 interrupted downloads, one at a time, without following links or leaving
@@ -80,6 +81,14 @@ may be group-writable (0775). v1.7.1 skips the refresh for such a directory
 (the scan still runs on the database it has) until it is made 0700 or 0755
 by its owner. A mount directly at `GRYPE_DB_CACHE_DIR` is not supported and
 also skips the refresh. Check each runner's directory before moving its pin.
+
+**Nothing may delete `grype-shared/db-update.lock`.** The lock file
+serialises refreshes across jobs and pins. A refresh holds the lock's inode
+for as long as its download runs, so if a cleaner deletes the file meanwhile,
+the next job creates a new one and two refreshes can run, and prune, at once.
+Keeper, cache cleaners and operators must leave the file in place; it is a few
+bytes. Same-device bind mounts at `db` or `.staging` are not detected on Linux
+either; see issue #26.
 
 **pinact runs with double-dash flags.** Upstream's wrapper still builds
 `pinact run -format sarif`, which pinact v5 rejects, so every pull request that
