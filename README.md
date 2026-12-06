@@ -50,19 +50,45 @@ folder behind. The scan now runs `grype db update` under an exclusive lock
 beside the database, only when the last check is over two hours old, and
 then scans with auto-update off. See the comment in `plugin.yaml`.
 
-**grype's refresh downloads inside the database directory (unreleased).**
-Trunk runs a linter with only the environment its definition names, so
-TMPDIR was unset and an interrupted refresh left its 205 MB archive in `/tmp`
-on the system disk, where nothing cleans it. The refresh now stages in
-`grype-shared/db/.staging`, created with mode 0700 whatever the caller's
-umask and used only if it is a real directory on the database's device, not a
-mount point, owned and writable by the current user, and writable by no one
-else (otherwise the refresh is skipped
-with a message, and the scan still runs); the leading dot keeps it out of the freshness check's
-`db/*/last_update_check` glob, in this and older releases; the scan keeps the caller's TMPDIR. No error in the refresh stops
-the scan, and a failed refresh is reported. The fix applies only to
-repositories pinning a release that contains it; jobs on older pins still
-stage in `/tmp`.
+**grype's refresh downloads inside the database directory (v1.7.0; pruning
+and the database-directory check from v1.7.1).** Trunk runs a linter with only
+the environment its definition names, so TMPDIR was unset and an interrupted
+refresh left its 205 MB archive in `/tmp` on the system disk, where nothing
+cleans it. The refresh now stages in `grype-shared/db/.staging`. Both `db` and
+`.staging` are created with mode 0700 whatever the caller's umask, and are used
+only if each is a real directory (not a link) on the cache volume, not a mount
+point, owned and writable by the current user, and writable by no one else;
+otherwise the refresh is skipped with a message giving the path, the reason,
+its mode and its owner, and the scan still runs. `GRYPE_DB_CACHE_DIR` is made
+absolute first, so a trailing slash or a relative path cannot slip a link
+past the check; a value that is empty, has a `..` segment, or names the
+working directory or one of its parents is refused and the refresh skipped. The leading dot keeps staging out of the freshness check's
+`db/*/last_update_check` glob, in this and older releases. Before each refresh
+the shim removes entries in `.staging` older than 24 hours, the leftovers of
+interrupted downloads, one at a time, without following links or leaving
+`.staging`; an entry that cannot be removed is reported and the others still
+go. On Linux, pruning is skipped while anything is mounted inside `.staging`.
+Leftovers younger than a day, and any that cannot be removed, stay until a
+later refresh or an operator clears them. The scan keeps the caller's TMPDIR.
+No error in the refresh stops the scan, and a failed refresh is reported. The
+fix applies only to repositories pinning a release that contains it; jobs on
+older pins still stage in `/tmp`, and the `grype-db-download*` folders left
+directly in `db` by older releases are Keeper's to reclaim.
+
+**Upgrading to v1.7.1: check the database directory's mode first.** Older
+pins created `grype-shared/db` with the caller's umask, so under umask 002 it
+may be group-writable (0775). v1.7.1 skips the refresh for such a directory
+(the scan still runs on the database it has) until it is made 0700 or 0755
+by its owner. A mount directly at `GRYPE_DB_CACHE_DIR` is not supported and
+also skips the refresh. Check each runner's directory before moving its pin.
+
+**Nothing may delete `grype-shared/db-update.lock`.** The lock file
+serialises refreshes across jobs and pins. A refresh holds the lock's inode
+for as long as its download runs, so if a cleaner deletes the file meanwhile,
+the next job creates a new one and two refreshes can run, and prune, at once.
+Keeper, cache cleaners and operators must leave the file in place; it is a few
+bytes. Same-device bind mounts at `db` or `.staging` are not detected on Linux
+either; see issue #26.
 
 **pinact runs with double-dash flags.** Upstream's wrapper still builds
 `pinact run -format sarif`, which pinact v5 rejects, so every pull request that
