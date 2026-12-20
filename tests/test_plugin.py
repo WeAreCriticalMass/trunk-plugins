@@ -272,6 +272,16 @@ class GrypeRefreshTests(unittest.TestCase):
         self.scan()
         self.assertEqual(self.calls(), ["scan"])
 
+    def test_a_recent_check_without_a_database_still_refreshes(self) -> None:
+        self.stamp(0, with_db=False)
+        self.scan()
+        self.assertEqual(self.calls(), ["update", "scan"])
+
+    def test_a_future_check_does_not_suppress_a_refresh(self) -> None:
+        self.stamp(-3)
+        self.scan()
+        self.assertEqual(self.calls(), ["update", "scan"])
+
     def test_a_stale_check_is_refreshed(self) -> None:
         self.stamp(3)
         self.scan()
@@ -359,6 +369,31 @@ class GrypeRefreshTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("is a mount point", result.stderr)
         self.assertEqual(self.calls(), ["scan"])
+
+    def assert_linux_bind_mount_skips_refresh(self, mounted: Path) -> None:
+        self.stamp(3)
+        staging = self.staged()
+        # A same-device bind mount passes the stat-based root check.
+        mountpoint = os.fsencode(mounted.resolve()).replace(b" ", b"\\040")
+        row = b"42 31 8:1 /bound " + mountpoint + b" rw - ext4 /dev/a rw\n"
+        patch = (
+            'import builtins, io, sys; sys.platform = "linux"; '
+            "_open = builtins.open; "
+            "builtins.open = lambda p, *a, **k: "
+            f'io.BytesIO({row!r}) if p == "/proc/self/mountinfo" '
+            "else _open(p, *a, **k)"
+        )
+        result = self.run_shim(patch=patch)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("is a mount point", result.stderr)
+        self.assertEqual(self.calls(), ["scan"])
+        self.assertFalse((staging / ".last-refresh-attempt").exists())
+
+    def test_linux_bind_mount_at_db_skips_refresh(self) -> None:
+        self.assert_linux_bind_mount_skips_refresh(self.db)
+
+    def test_linux_bind_mount_at_staging_skips_refresh(self) -> None:
+        self.assert_linux_bind_mount_skips_refresh(self.db / ".staging")
 
     def test_the_scan_keeps_the_callers_tmpdir(self) -> None:
         self.env["TMPDIR"] = str(self.db.parent.parent / "caller tmp")
@@ -605,9 +640,11 @@ class GrypeRefreshTests(unittest.TestCase):
             )
             for n in range(6)
         ]
-        for process in processes:
-            process.communicate(timeout=30)
-            self.assertEqual(process.returncode, 0)
+        results = [
+            (process, process.communicate(timeout=30)[1]) for process in processes
+        ]
+        for process, error in results:
+            self.assertEqual(process.returncode, 0, error.decode())
         self.assertEqual(self.calls().count("update"), 1)
         self.assertEqual(self.calls().count("scan"), 6)
 
@@ -676,6 +713,44 @@ class GrypeRefreshTests(unittest.TestCase):
         out = self.scan()
         self.assertEqual(self.calls(), ["update", "scan"])
         self.assertEqual(out["auto_update"], "false")
+
+    def test_failed_cold_refresh_does_not_retry_immediately(self) -> None:
+        self.env["FAKE_GRYPE_UPDATE_FAILS"] = "1"
+        self.env["FAKE_GRYPE_UPDATE_SECONDS"] = "0"
+        first = self.run_shim()
+        second = self.run_shim()
+        self.assertNotEqual(first.returncode, 0)
+        self.assertNotEqual(second.returncode, 0)
+        self.assertIn("recent refresh attempt", second.stderr)
+        self.assertEqual(self.calls(), ["update", "scan", "scan"])
+        self.assertFalse((self.db / "6" / "last_update_check").exists())
+
+    def test_expired_retry_interval_allows_a_fresh_database(self) -> None:
+        self.env["FAKE_GRYPE_UPDATE_FAILS"] = "1"
+        self.env["FAKE_GRYPE_UPDATE_SECONDS"] = "0"
+        self.assertNotEqual(self.run_shim().returncode, 0)
+        marker = self.db / ".staging" / ".last-refresh-attempt"
+        then = time.time() - 16 * 60
+        os.utime(marker, (then, then))
+        del self.env["FAKE_GRYPE_UPDATE_FAILS"]
+        self.scan()
+        self.scan()
+        self.assertEqual(self.calls(), ["update", "scan", "update", "scan", "scan"])
+
+    def test_retry_marker_symlink_is_never_followed(self) -> None:
+        self.stamp(3)
+        staging = self.db / ".staging"
+        staging.mkdir()
+        outside = self.db.parent / "outside"
+        outside.mkdir()
+        marker = staging / ".last-refresh-attempt"
+        marker.symlink_to(outside)
+        result = self.run_shim()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("invalid refresh attempt directory", result.stderr)
+        self.assertEqual(self.calls(), ["scan"])
+        self.assertTrue(marker.is_symlink())
+        self.assertTrue(outside.is_dir())
 
 
 def oxipng_downloads() -> list[dict[str, str]]:

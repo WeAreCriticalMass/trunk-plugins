@@ -49,6 +49,16 @@ and every download Trunk's time budget killed left a `grype-db-download*`
 folder behind. The scan now runs `grype db update` under an exclusive lock
 beside the database, only when the last check is over two hours old, and
 then scans with auto-update off. See the comment in `plugin.yaml`.
+The check marker must be a regular file in a numeric schema directory beside
+a non-empty database. A missing database or a future-dated marker cannot
+suppress a refresh. The marker controls refresh frequency. Database age and
+integrity are verified separately during qualification.
+
+A refresh attempt also reserves a 15-minute retry interval under the same
+lock. If the download fails or is interrupted before updating the database's
+check time, queued scans reuse the database on disk during the interval.
+Grype still rejects a missing or stale database. The reservation leaves the
+database's recorded freshness unchanged.
 
 **grype's refresh downloads inside the database directory (v1.7.0; pruning
 and the database-directory check from v1.7.1).** Trunk runs a linter with only
@@ -79,16 +89,16 @@ directly in `db` by older releases are Keeper's to reclaim.
 pins created `grype-shared/db` with the caller's umask, so under umask 002 it
 may be group-writable (0775). v1.7.1 skips the refresh for such a directory
 (the scan still runs on the database it has) until it is made 0700 or 0755
-by its owner. A mount directly at `GRYPE_DB_CACHE_DIR` is not supported and
-also skips the refresh. Check each runner's directory before moving its pin.
+by its owner. A mount directly at `GRYPE_DB_CACHE_DIR` or `.staging` skips
+the refresh. On Linux this includes same-device bind mounts listed in
+`/proc/self/mountinfo`. Check each runner's directory before moving its pin.
 
 **Nothing may delete `grype-shared/db-update.lock`.** The lock file
 serialises refreshes across jobs and pins. A refresh holds the lock's inode
 for as long as its download runs, so if a cleaner deletes the file meanwhile,
 the next job creates a new one and two refreshes can run, and prune, at once.
 Keeper, cache cleaners and operators must leave the file in place; it is a few
-bytes. Same-device bind mounts at `db` or `.staging` are not detected on Linux
-either; see issue #26.
+bytes.
 
 **pinact runs with double-dash flags.** Upstream's wrapper still builds
 `pinact run -format sarif`, which pinact v5 rejects, so every pull request that
