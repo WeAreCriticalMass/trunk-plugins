@@ -146,8 +146,19 @@ print(json.dumps({
     "argv": sys.argv[1:],
     "auto_update": os.environ.get("GRYPE_DB_AUTO_UPDATE"),
     "tmpdir": os.environ.get("TMPDIR"),
+    "runs": [{"results": json.loads(os.environ.get("FAKE_GRYPE_RESULTS", "[]"))}],
 }))
+sys.exit(int(os.environ.get("FAKE_GRYPE_SCAN_EXIT", "0")))
 """
+
+
+def finding(uri: str) -> dict:
+    """One SARIF result located the way grype's own presenter locates it."""
+    return {
+        "ruleId": "GHSA-test",
+        "level": "error",
+        "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}],
+    }
 
 
 def grype_run() -> str:
@@ -676,6 +687,194 @@ class GrypeRefreshTests(unittest.TestCase):
         out = self.scan()
         self.assertEqual(self.calls(), ["update", "scan"])
         self.assertEqual(out["auto_update"], "false")
+
+    def located(self, target: str, *results: dict) -> subprocess.CompletedProcess:
+        self.stamp(hours_ago=0.1)
+        self.env["FAKE_GRYPE_RESULTS"] = json.dumps(results)
+        return self.run_shim(target)
+
+    def test_findings_name_the_scanned_file(self) -> None:
+        # grype names a file it scans "/<basename>", which Trunk looks for at the
+        # root of the disk, does not find, and drops: the check then passes.
+        for target, uri in (
+            ("package-lock.json", "/package-lock.json"),
+            ("sub/dir/uv.lock", "/uv.lock"),
+            ("with space/Cargo.lock", "/Cargo.lock"),
+            ("sub/uv.lock", "sub/uv.lock"),  # should grype ever get it right
+        ):
+            with self.subTest(target=target, uri=uri):
+                result = self.located(shlex.quote(target), finding(uri), finding(uri))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                # Only the path changes: every finding and its level is kept.
+                self.assertEqual(
+                    json.loads(result.stdout)["runs"][0]["results"],
+                    [finding(target)] * 2,
+                )
+
+    def test_a_finding_that_maps_to_no_file_fails_the_scan(self) -> None:
+        good = finding("/uv.lock")
+        for bad in (
+            finding("/other.lock"),
+            finding("/sub/uv.lock"),
+            finding(""),
+            {"ruleId": "GHSA-test"},
+            {"ruleId": "GHSA-test", "locations": []},
+            {"ruleId": "GHSA-test", "locations": [{}]},
+        ):
+            with self.subTest(bad=bad):
+                result = self.located("sub/uv.lock", good, bad)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("GHSA-test", result.stderr)
+                self.assertIn("sub/uv.lock", result.stderr)
+
+    def test_a_failed_scan_keeps_its_exit_code(self) -> None:
+        self.env["FAKE_GRYPE_SCAN_EXIT"] = "2"
+        self.assertEqual(self.located("uv.lock").returncode, 2)
+
+
+# Lock files with old packages that have published advisories, one per ecosystem.
+VULNERABLE = {
+    "package-lock.json": json.dumps(
+        {
+            "name": "probe",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": {
+                "": {"name": "probe", "dependencies": {"lodash": "4.17.15"}},
+                "node_modules/lodash": {"version": "4.17.15"},
+            },
+        },
+        indent=2,
+    ),
+    "Cargo.lock": """\
+version = 3
+
+[[package]]
+name = "time"
+version = "0.1.43"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+""",
+}
+
+
+GRYPE_DB = os.environ.get("TRUNK_PLUGINS_GRYPE_DB")
+
+
+@unittest.skipUnless(GRYPE_DB, "needs Trunk and TRUNK_PLUGINS_GRYPE_DB")
+class GrypeTrunkTests(unittest.TestCase):
+    """The real `trunk check` and grype, with this checkout's plugin.yaml.
+
+    TRUNK_PLUGINS_GRYPE_DB names a copy of ~/.cache/grype-shared/db made for
+    this test (`cp -Rc` on a Mac takes no space). Never name the shared one:
+    some grype releases rewrite the database they open, and one stopped halfway
+    leaves it unusable for every repository. The copy is reached through a link,
+    which the refresh refuses to follow, so nothing is downloaded.
+    """
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name).resolve()
+        cache = root / "home" / ".cache"
+        (cache / "grype-shared").mkdir(parents=True)
+        real = Path.home() / ".cache"
+        self.assertNotEqual(Path(GRYPE_DB).resolve(), real / "grype-shared" / "db")
+        (cache / "grype-shared" / "db").symlink_to(Path(GRYPE_DB).resolve())
+        (cache / "trunk").symlink_to(real / "trunk")
+        self.repo = root / "repo"
+        (self.repo / ".trunk").mkdir(parents=True)
+        (self.repo / ".trunk" / "trunk.yaml").write_text(
+            f"""\
+version: 0.1
+cli:
+  version: 1.29.0
+plugins:
+  sources:
+    - id: trunk
+      ref: v1.11.0
+      uri: https://github.com/trunk-io/plugins
+    - id: critical-mass
+      local: {ROOT}
+lint:
+  enabled:
+    - grype@0.122.1
+""",
+            encoding="utf-8",
+        )
+        self.env = {
+            "HOME": str(root / "home"),
+            "PATH": os.environ["PATH"],
+            "GIT_CONFIG_GLOBAL": os.devnull,
+        }
+        self.git("init", "-q")
+        self.commit()
+        self.addCleanup(self.trunk, "daemon", "shutdown")
+
+    def git(self, *args: str) -> None:
+        identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run(  # nosec B603 B607 -- fixed argv in a temporary repository.
+            ["git", *identity, *args], cwd=self.repo, env=self.env, check=True
+        )
+
+    def commit(self) -> None:
+        self.git("add", "-A")
+        self.git("commit", "-qm", "probe")
+
+    def check(self, *args: str) -> subprocess.CompletedProcess:
+        return self.trunk("check", "--ci", "--no-fix", "--color=false", *args)
+
+    def trunk(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(  # nosec B603 B607 -- fixed argv.
+            ["trunk", *args],
+            cwd=self.repo,
+            env=self.env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=600,
+        )
+
+    def test_known_vulnerable_lock_files_fail_the_check(self) -> None:
+        for folder in (self.repo, self.repo / "sub" / "dir"):
+            folder.mkdir(parents=True, exist_ok=True)
+            for name, text in VULNERABLE.items():
+                (folder / name).write_text(text, encoding="utf-8")
+        self.git("add", "-A")
+
+        locks = {
+            f"{folder}{name}" for folder in ("", "sub/dir/") for name in VULNERABLE
+        }
+
+        with self.subTest("--all"):
+            self.assert_reported(self.check("--all"), locks)
+        with self.subTest("changed files"):
+            # Trunk calls any linter's finding in a new root Cargo.lock existing,
+            # because clippy and rustfmt list that file under `affects_cache`.
+            result = self.check("--upstream=HEAD")
+            self.assert_reported(result, locks - {"Cargo.lock"})
+
+        # Trunk scans the base version of a changed file too, and subtracts what
+        # it finds there. That works only if both scans name the same path.
+        self.commit()
+        lock = self.repo / "sub" / "dir" / "Cargo.lock"
+        lock.write_text("# touched\n" + VULNERABLE["Cargo.lock"], encoding="utf-8")
+        with self.subTest("existing issues"):
+            result = self.check("--upstream=HEAD")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("1 existing issue", result.stdout)
+
+    def assert_reported(
+        self, result: subprocess.CompletedProcess, locks: set[str]
+    ) -> None:
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(set(re.findall(r"(?m)^(\S+):1:1$", result.stdout)), locks)
+        for advisory, name in (
+            ("GHSA-35jh-r3h4-6jhm", "package-lock.json"),
+            ("GHSA-wcg3-cvx6-7396", "Cargo.lock"),
+        ):
+            expected = sum(Path(lock).name == name for lock in locks)
+            self.assertEqual(result.stdout.count(advisory), expected)
 
 
 def oxipng_downloads() -> list[dict[str, str]]:

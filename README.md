@@ -75,6 +75,17 @@ fix applies only to repositories pinning a release that contains it; jobs on
 older pins still stage in `/tmp`, and the `grype-db-download*` folders left
 directly in `db` by older releases are Keeper's to reclaim.
 
+**grype's findings name the real file (from the first release after v1.7.1).**
+grype reports a scanned lockfile as `/<basename>`, which Trunk takes for a file
+outside the repository, so it dropped every finding and the check passed. Every
+earlier release is affected, whichever grype version is pinned. The scan now
+writes the path Trunk gave it, and fails if a finding is located anywhere else.
+Adopting it can turn a passing check red: the advisories were there all along.
+Two gaps remain, both outside this override. Trunk's `lockfile` type has no
+`uv.lock`, so neither grype nor osv-scanner scans one. And when only changed
+files are checked, Trunk calls any finding in a root `Cargo.lock` or `go.mod`
+"existing", so it does not block; `trunk check --all` reports it.
+
 **Upgrading to v1.7.1: check the database directory's mode first.** Older
 pins created `grype-shared/db` with the caller's umask, so under umask 002 it
 may be group-writable (0775). v1.7.1 skips the refresh for such a directory
@@ -158,4 +169,7 @@ around.
 ## Verification and agent rules
 
 - Agent guidance: [`AGENTS.md`](AGENTS.md)
+- grype through the real Trunk: see `GrypeTrunkTests` in `tests/test_plugin.py`.
+  It is skipped unless `TRUNK_PLUGINS_GRYPE_DB` names a disposable database copy,
+  so CI does not run it.
 - Local validation: `mise run ci:validate` (`mise run test` via `mise.toml`)
