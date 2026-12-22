@@ -171,6 +171,6 @@ around.
 
 - Agent guidance: [`AGENTS.md`](AGENTS.md)
 - grype through the real Trunk: see `GrypeTrunkTests` in `tests/test_plugin.py`.
-  It is skipped unless `TRUNK_PLUGINS_GRYPE_DB` names a disposable database copy,
-  so CI does not run it.
+  It is skipped unless `TRUNK_PLUGINS_GRYPE_DB` names a grype database, which it
+  copies first, so CI does not run it.
 - Local validation: `mise run ci:validate` (`mise run test` via `mise.toml`)

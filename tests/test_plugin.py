@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess  # nosec B404 -- runs the shim under test with a fixed argv.
 import sys
@@ -146,7 +147,8 @@ print(json.dumps({
     "argv": sys.argv[1:],
     "auto_update": os.environ.get("GRYPE_DB_AUTO_UPDATE"),
     "tmpdir": os.environ.get("TMPDIR"),
-    "runs": [{"results": json.loads(os.environ.get("FAKE_GRYPE_RESULTS", "[]"))}],
+    "runs": [{"results": json.loads(os.environ.get("FAKE_GRYPE_RESULTS", "[]"))}]
+    * int(os.environ.get("FAKE_GRYPE_RUNS", "1")),
 }))
 sys.exit(int(os.environ.get("FAKE_GRYPE_SCAN_EXIT", "0")))
 """
@@ -734,6 +736,11 @@ class GrypeRefreshTests(unittest.TestCase):
         result = self.run_shim("sub/uv.lock")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("no results for sub/uv.lock", result.stderr)
+        self.env["FAKE_GRYPE_RUNS"] = "0"
+        result = self.located("sub/uv.lock")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no results for sub/uv.lock", result.stderr)
+        self.env["FAKE_GRYPE_RUNS"] = "1"
         self.assertEqual(self.located("sub/uv.lock").returncode, 0)
 
     def test_a_failed_scan_keeps_its_exit_code(self) -> None:
@@ -769,37 +776,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 GRYPE_DB = os.environ.get("TRUNK_PLUGINS_GRYPE_DB")
 
 
-def is_shared_db(path: str | Path, home: Path) -> bool:
-    """Whether `path` is the live database or lies in its folder, by any name."""
-    shared = (home / ".cache" / "grype-shared").resolve()
-    return Path(path).resolve().is_relative_to(shared)
-
-
-class SharedDatabaseGuardTests(unittest.TestCase):
-    def test_the_shared_database_is_recognised_by_any_name(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            home = Path(directory) / "home"
-            live = Path(directory) / "volume" / ".cache" / "grype-shared" / "db"
-            live.mkdir(parents=True)
-            home.mkdir()
-            # ~/.cache is itself a link on the owner's Mac.
-            (home / ".cache").symlink_to(live.parent.parent)
-            alias = Path(directory) / "alias"
-            alias.symlink_to(live)
-            for name in (live, home / ".cache" / "grype-shared" / "db", alias):
-                self.assertTrue(is_shared_db(name, home), name)
-            self.assertFalse(is_shared_db(Path(directory) / "copy", home))
-
-
 @unittest.skipUnless(GRYPE_DB, "needs Trunk and TRUNK_PLUGINS_GRYPE_DB")
 class GrypeTrunkTests(unittest.TestCase):
     """The real `trunk check` and grype, with this checkout's plugin.yaml.
 
-    TRUNK_PLUGINS_GRYPE_DB names a copy of ~/.cache/grype-shared/db made for
-    this test (`cp -Rc` on a Mac takes no space). Never name the shared one:
-    some grype releases rewrite the database they open, and one stopped halfway
-    leaves it unusable for every repository. The copy is reached through a link,
-    which the refresh refuses to follow, so nothing is downloaded.
+    TRUNK_PLUGINS_GRYPE_DB names a grype database directory, such as
+    ~/.cache/grype-shared/db. grype never opens it: some releases rewrite the
+    database they open, and one stopped halfway leaves it unusable for every
+    repository. The test makes its own copy, about 4 GB, and deletes it after.
+    That copy is reached through a link, which the refresh refuses to follow,
+    so nothing is downloaded.
     """
 
     def setUp(self) -> None:
@@ -809,8 +795,8 @@ class GrypeTrunkTests(unittest.TestCase):
         cache = root / "home" / ".cache"
         (cache / "grype-shared").mkdir(parents=True)
         real = Path.home() / ".cache"
-        self.assertFalse(is_shared_db(GRYPE_DB, Path.home()), "name a copy")
-        (cache / "grype-shared" / "db").symlink_to(Path(GRYPE_DB).resolve())
+        shutil.copytree(Path(GRYPE_DB) / "6", root / "db" / "6")
+        (cache / "grype-shared" / "db").symlink_to(root / "db")
         (cache / "trunk").symlink_to(real / "trunk")
         self.repo = root / "repo"
         (self.repo / ".trunk").mkdir(parents=True)
@@ -865,6 +851,16 @@ lint:
             check=False,
             timeout=600,
         )
+
+    def test_a_clean_lock_file_passes(self) -> None:
+        clean = {"name": "probe", "version": "1.0.0", "lockfileVersion": 3}
+        clean["packages"] = {"": {"name": "probe", "version": "1.0.0"}}
+        lock = self.repo / "package-lock.json"
+        lock.write_text(json.dumps(clean), encoding="utf-8")
+        self.git("add", "-A")
+        result = self.check("--all")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("No issues", result.stdout)
 
     def test_known_vulnerable_lock_files_fail_the_check(self) -> None:
         for folder in (self.repo, self.repo / "sub" / "dir"):
