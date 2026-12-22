@@ -78,7 +78,8 @@ directly in `db` by older releases are Keeper's to reclaim.
 **grype's findings name the real file (from the first release after v1.7.1).**
 grype reports a scanned lockfile as `/<basename>`, which Trunk takes for a file
 outside the repository, so it dropped every finding and the check passed. Every
-earlier release is affected, whichever grype version is pinned. The scan now
+earlier release is affected when it is paired with trunk-io/plugins below
+v1.12.0, whose own parser repairs the path. The scan now
 writes the path Trunk gave it, and fails if a finding is located anywhere else.
 Adopting it can turn a passing check red: the advisories were there all along.
 Two gaps remain, both outside this override. Trunk's `lockfile` type has no

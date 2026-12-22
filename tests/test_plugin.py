@@ -727,6 +727,15 @@ class GrypeRefreshTests(unittest.TestCase):
                 self.assertIn("GHSA-test", result.stderr)
                 self.assertIn("sub/uv.lock", result.stderr)
 
+    def test_a_report_without_results_fails_the_scan(self) -> None:
+        # In SARIF, no list at all means nothing was scanned; a clean scan has [].
+        self.stamp(hours_ago=0.1)
+        self.env["FAKE_GRYPE_RESULTS"] = "null"
+        result = self.run_shim("sub/uv.lock")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no results for sub/uv.lock", result.stderr)
+        self.assertEqual(self.located("sub/uv.lock").returncode, 0)
+
     def test_a_failed_scan_keeps_its_exit_code(self) -> None:
         self.env["FAKE_GRYPE_SCAN_EXIT"] = "2"
         self.assertEqual(self.located("uv.lock").returncode, 2)
@@ -760,6 +769,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 GRYPE_DB = os.environ.get("TRUNK_PLUGINS_GRYPE_DB")
 
 
+def is_shared_db(path: str | Path, home: Path) -> bool:
+    """Whether `path` is the live database or lies in its folder, by any name."""
+    shared = (home / ".cache" / "grype-shared").resolve()
+    return Path(path).resolve().is_relative_to(shared)
+
+
+class SharedDatabaseGuardTests(unittest.TestCase):
+    def test_the_shared_database_is_recognised_by_any_name(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory) / "home"
+            live = Path(directory) / "volume" / ".cache" / "grype-shared" / "db"
+            live.mkdir(parents=True)
+            home.mkdir()
+            # ~/.cache is itself a link on the owner's Mac.
+            (home / ".cache").symlink_to(live.parent.parent)
+            alias = Path(directory) / "alias"
+            alias.symlink_to(live)
+            for name in (live, home / ".cache" / "grype-shared" / "db", alias):
+                self.assertTrue(is_shared_db(name, home), name)
+            self.assertFalse(is_shared_db(Path(directory) / "copy", home))
+
+
 @unittest.skipUnless(GRYPE_DB, "needs Trunk and TRUNK_PLUGINS_GRYPE_DB")
 class GrypeTrunkTests(unittest.TestCase):
     """The real `trunk check` and grype, with this checkout's plugin.yaml.
@@ -778,7 +809,7 @@ class GrypeTrunkTests(unittest.TestCase):
         cache = root / "home" / ".cache"
         (cache / "grype-shared").mkdir(parents=True)
         real = Path.home() / ".cache"
-        self.assertNotEqual(Path(GRYPE_DB).resolve(), real / "grype-shared" / "db")
+        self.assertFalse(is_shared_db(GRYPE_DB, Path.home()), "name a copy")
         (cache / "grype-shared" / "db").symlink_to(Path(GRYPE_DB).resolve())
         (cache / "trunk").symlink_to(real / "trunk")
         self.repo = root / "repo"

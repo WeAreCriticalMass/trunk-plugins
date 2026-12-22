@@ -327,6 +327,8 @@ lint:
             """  return r.returncode""",
             """ sarif = json.loads(r.stdout)""",
             """ for run in sarif["runs"]:""",
+            """  if not isinstance(run.get("results"), list):""",
+            """   return "grype: the report has no results for " + target + "; failing, because nothing was scanned" """,
             """  for result in run["results"]:""",
             """   try:""",
             """    files = [l["physicalLocation"]["artifactLocation"] for l in result["locations"]]""",
