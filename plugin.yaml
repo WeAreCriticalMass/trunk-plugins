@@ -121,6 +121,17 @@ lint:
     # the scan once that is too old, so a broken refresh shows up as red CI
     # rather than silently.
     #
+    # The scan puts the real path in grype's report. For `file:sub/uv.lock`
+    # grype names the file `/uv.lock`. Trunk reads that as a file at the root
+    # of the disk, outside the repository, and drops the finding without a
+    # word, so until this was added a vulnerable lockfile passed the check.
+    # Each scan is given one file, so every finding is in that file, and its
+    # path becomes the one Trunk passed. Trunk's scan of the base version gets
+    # the same path, so issues that were already there still count as existing.
+    # A finding located anywhere else, or nowhere, stops the scan with an
+    # error. Nothing but the path is changed. Upstream repairs the path with a
+    # parser from v1.12.0; that sets the same value, so both can run.
+    #
     # Only `run` is named on upstream's command: Trunk merges commands on
     # [name, version, platforms], so output, parser and success codes stay
     # upstream's.
@@ -133,7 +144,7 @@ lint:
       commands:
         - name: fs-vuln
           run: >-
-            python3 -I -c 'import fcntl, glob, os, stat, subprocess, sys, time;
+            python3 -I -c 'import fcntl, glob, json, os, stat, subprocess, sys, time;
             raw = os.environ["GRYPE_DB_CACHE_DIR"]; db = None;
             due = lambda: time.time() - max([os.path.getmtime(p) for p in glob.glob(os.path.join(db, "*", "last_update_check"))] or [0]) > 7200;
             exec(chr(10).join([
@@ -309,10 +320,31 @@ lint:
             """   os.close(pfd)""",
             """ except Exception as e:""",
             """  print("grype: database refresh skipped: " + type(e).__name__ + ": " + str(e), file=sys.stderr)""",
+            """def scan(target):""",
+            """ r = subprocess.run(["grype", "file:" + target, "-o", "sarif", "--quiet"], stdout=subprocess.PIPE, check=False)""",
+            """ if r.returncode:""",
+            """  sys.stdout.buffer.write(r.stdout)""",
+            """  return r.returncode""",
+            """ sarif = json.loads(r.stdout)""",
+            """ runs = sarif.get("runs")""",
+            """ if not runs or not all(isinstance(run.get("results"), list) for run in runs):""",
+            """  return "grype: the report has no results for " + target + "; failing, because nothing was scanned" """,
+            """ for run in runs:""",
+            """  for result in run["results"]:""",
+            """   try:""",
+            """    files = [l["physicalLocation"]["artifactLocation"] for l in result["locations"]]""",
+            """    uris = [f["uri"] for f in files]""",
+            """   except (KeyError, TypeError):""",
+            """    uris = []""",
+            """   if not uris or set(uris) - {target, "/" + os.path.basename(target)}:""",
+            """    return "grype: " + str(result.get("ruleId")) + " is located at " + (", ".join(map(str, uris)) or "no file") + ", not in the scanned file " + target + "; failing, because Trunk would drop it unseen" """,
+            """   for f in files:""",
+            """    f["uri"] = target""",
+            """ print(json.dumps(sarif))""",
             """refresh()""",
             ]));
             os.environ["GRYPE_DB_AUTO_UPDATE"] = "false";
-            os.execvp("grype", ["grype", "file:" + sys.argv[1], "-o", "sarif", "--quiet"])'
+            sys.exit(scan(sys.argv[1]))'
             ${target}
 
     # pinact v5 compatibility, until upstream releases trunk-io/plugins#1180.
