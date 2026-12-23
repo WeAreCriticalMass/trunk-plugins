@@ -100,11 +100,31 @@ class PinactShimTests(unittest.TestCase):
         self.assertIn("enabled: false", upgrade)
 
 
+class LockFileTests(unittest.TestCase):
+    """What the skipped Trunk tests prove, pinned here so that CI sees a change."""
+
+    def test_both_scanners_read_uv_lock_beside_upstreams_lock_files(self) -> None:
+        self.assertIn(
+            "\n  files:\n    - name: uv-lockfile\n"
+            "      filenames:\n        - uv.lock\n\n",
+            PLUGIN,
+        )
+        for name in ("grype", "osv-scanner"):
+            with self.subTest(name):
+                files = "      files: [lockfile, uv-lockfile]"
+                self.assertIn(files, definition(name).splitlines())
+
+    def test_no_rust_linter_claims_cargo_lock(self) -> None:
+        for name in ("clippy", "rustfmt"):
+            with self.subTest(name):
+                self.assertEqual(
+                    definition(name).strip(), "affects_cache: [Cargo.toml]"
+                )
+
+
 class GrypeOverrideTests(unittest.TestCase):
     def test_one_database_per_machine_and_path_restated(self) -> None:
-        grype = PLUGIN.split("    - name: grype\n", 1)[1].split(
-            "    - name: pinact", 1
-        )[0]
+        grype = definition("grype")
         self.assertIn("value: ${env.HOME}/.cache/grype-shared/db", grype)
         # Trunk replaces sequences, so dropping PATH would leave grype unrunnable.
         self.assertIn('list: ["${linter}", "${env.PATH}"]', grype)
@@ -165,9 +185,7 @@ def finding(uri: str) -> dict:
 
 def grype_run() -> str:
     """The grype scan command's folded `run:` value, joined as YAML joins it."""
-    section = PLUGIN.split("\n    - name: grype\n", 1)[1].split(
-        "\n    - name: pinact", 1
-    )[0]
+    section = definition("grype")
     lines = section.split("          run: >-\n", 1)[1].splitlines()
     folded = []
     for line in lines:
