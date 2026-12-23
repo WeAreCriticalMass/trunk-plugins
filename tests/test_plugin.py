@@ -770,6 +770,15 @@ name = "time"
 version = "0.1.43"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 """,
+    "uv.lock": """\
+version = 1
+requires-python = ">=3.12"
+
+[[package]]
+name = "jinja2"
+version = "2.10"
+source = { registry = "https://pypi.org/simple" }
+""",
 }
 
 
@@ -876,10 +885,7 @@ lint:
         with self.subTest("--all"):
             self.assert_reported(self.check("--all"), locks)
         with self.subTest("changed files"):
-            # Trunk calls any linter's finding in a new root Cargo.lock existing,
-            # because clippy and rustfmt list that file under `affects_cache`.
-            result = self.check("--upstream=HEAD")
-            self.assert_reported(result, locks - {"Cargo.lock"})
+            self.assert_reported(self.check("--upstream=HEAD"), locks)
 
         # Trunk scans the base version of a changed file too, and subtracts what
         # it finds there. That works only if both scans name the same path.
@@ -899,6 +905,7 @@ lint:
         for advisory, name in (
             ("GHSA-35jh-r3h4-6jhm", "package-lock.json"),
             ("GHSA-wcg3-cvx6-7396", "Cargo.lock"),
+            ("GHSA-462w-v97r-4m45", "uv.lock"),
         ):
             expected = sum(Path(lock).name == name for lock in locks)
             self.assertEqual(result.stdout.count(advisory), expected)

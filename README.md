@@ -82,10 +82,14 @@ earlier release is affected when it is paired with trunk-io/plugins below
 v1.12.0, whose own parser repairs the path. The scan now
 writes the path Trunk gave it, and fails if a finding is located anywhere else.
 Adopting it can turn a passing check red: the advisories were there all along.
-Two gaps remain, both outside this override. Trunk's `lockfile` type has no
-`uv.lock`, so neither grype nor osv-scanner scans one. And when only changed
-files are checked, Trunk calls any finding in a root `Cargo.lock` or `go.mod`
-"existing", so it does not block; `trunk check --all` reports it.
+
+**grype and osv-scanner read `uv.lock`, and a newly vulnerable root
+`Cargo.lock` blocks (from the first release after v1.7.1).** Trunk's `lockfile`
+type leaves `uv.lock` out, so neither scanner opened one. And when only changed
+files were checked, Trunk called every finding in a root `Cargo.lock`
+"existing", because clippy and rustfmt list that file under `affects_cache`.
+Adopting this can turn a passing check red too. A root `go.mod` still has the
+second gap, through golangci-lint and gokart; `trunk check --all` reports it.
 
 **Upgrading to v1.7.1: check the database directory's mode first.** Older
 pins created `grype-shared/db` with the caller's umask, so under umask 002 it
