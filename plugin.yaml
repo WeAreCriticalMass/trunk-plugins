@@ -46,6 +46,15 @@ lint:
           cpu: x86_64
           url: https://github.com/shssoichiro/oxipng/releases/download/v${version}/oxipng-${version}-x86_64-pc-windows-msvc.zip
 
+  # Upstream's `lockfile` type (v1.11.0 and v1.12.0) leaves uv.lock out, so no
+  # scanner read it. It gets a type of its own here, because naming `lockfile`
+  # again would mean restating every file upstream lists. Remove the type, and
+  # the `files` lines that use it, once upstream lists uv.lock.
+  files:
+    - name: uv-lockfile
+      filenames:
+        - uv.lock
+
   definitions:
     # One vulnerability database for the machine, not one per repository.
     #
@@ -136,6 +145,7 @@ lint:
     # [name, version, platforms], so output, parser and success codes stay
     # upstream's.
     - name: grype
+      files: [lockfile, uv-lockfile]
       environment:
         - name: GRYPE_DB_CACHE_DIR
           value: ${env.HOME}/.cache/grype-shared/db
@@ -346,6 +356,23 @@ lint:
             os.environ["GRYPE_DB_AUTO_UPDATE"] = "false";
             sys.exit(scan(sys.argv[1]))'
             ${target}
+
+    # osv-scanner reads uv.lock too; see `files` above.
+    - name: osv-scanner
+      files: [lockfile, uv-lockfile]
+
+    # Trunk compares a changed file with its base version to tell a new finding
+    # from an old one. It skips that for a file that any known linter lists
+    # under `affects_cache`: it scans the changed file twice, and calls every
+    # finding in it existing. clippy and rustfmt list Cargo.lock, so a newly
+    # vulnerable root Cargo.lock passed a changed-files check, even in a
+    # repository that enables neither. Neither loses anything here: rustfmt's
+    # output does not depend on Cargo.lock, and clippy's results are not cached.
+    # go.mod has the same gap through golangci-lint and gokart, which is left.
+    - name: clippy
+      affects_cache: [Cargo.toml]
+    - name: rustfmt
+      affects_cache: [Cargo.toml]
 
     # pinact v5 compatibility, until upstream releases trunk-io/plugins#1180.
     #

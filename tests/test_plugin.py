@@ -100,11 +100,31 @@ class PinactShimTests(unittest.TestCase):
         self.assertIn("enabled: false", upgrade)
 
 
+class LockFileTests(unittest.TestCase):
+    """What the skipped Trunk tests prove, pinned here so that CI sees a change."""
+
+    def test_both_scanners_read_uv_lock_beside_upstreams_lock_files(self) -> None:
+        self.assertIn(
+            "\n  files:\n    - name: uv-lockfile\n"
+            "      filenames:\n        - uv.lock\n\n",
+            PLUGIN,
+        )
+        for name in ("grype", "osv-scanner"):
+            with self.subTest(name):
+                files = "      files: [lockfile, uv-lockfile]"
+                self.assertIn(files, definition(name).splitlines())
+
+    def test_no_rust_linter_claims_cargo_lock(self) -> None:
+        for name in ("clippy", "rustfmt"):
+            with self.subTest(name):
+                self.assertEqual(
+                    definition(name).strip(), "affects_cache: [Cargo.toml]"
+                )
+
+
 class GrypeOverrideTests(unittest.TestCase):
     def test_one_database_per_machine_and_path_restated(self) -> None:
-        grype = PLUGIN.split("    - name: grype\n", 1)[1].split(
-            "    - name: pinact", 1
-        )[0]
+        grype = definition("grype")
         self.assertIn("value: ${env.HOME}/.cache/grype-shared/db", grype)
         # Trunk replaces sequences, so dropping PATH would leave grype unrunnable.
         self.assertIn('list: ["${linter}", "${env.PATH}"]', grype)
@@ -165,9 +185,7 @@ def finding(uri: str) -> dict:
 
 def grype_run() -> str:
     """The grype scan command's folded `run:` value, joined as YAML joins it."""
-    section = PLUGIN.split("\n    - name: grype\n", 1)[1].split(
-        "\n    - name: pinact", 1
-    )[0]
+    section = definition("grype")
     lines = section.split("          run: >-\n", 1)[1].splitlines()
     folded = []
     for line in lines:
@@ -770,6 +788,15 @@ name = "time"
 version = "0.1.43"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 """,
+    "uv.lock": """\
+version = 1
+requires-python = ">=3.12"
+
+[[package]]
+name = "jinja2"
+version = "2.10"
+source = { registry = "https://pypi.org/simple" }
+""",
 }
 
 
@@ -876,10 +903,7 @@ lint:
         with self.subTest("--all"):
             self.assert_reported(self.check("--all"), locks)
         with self.subTest("changed files"):
-            # Trunk calls any linter's finding in a new root Cargo.lock existing,
-            # because clippy and rustfmt list that file under `affects_cache`.
-            result = self.check("--upstream=HEAD")
-            self.assert_reported(result, locks - {"Cargo.lock"})
+            self.assert_reported(self.check("--upstream=HEAD"), locks)
 
         # Trunk scans the base version of a changed file too, and subtracts what
         # it finds there. That works only if both scans name the same path.
@@ -899,6 +923,7 @@ lint:
         for advisory, name in (
             ("GHSA-35jh-r3h4-6jhm", "package-lock.json"),
             ("GHSA-wcg3-cvx6-7396", "Cargo.lock"),
+            ("GHSA-462w-v97r-4m45", "uv.lock"),
         ):
             expected = sum(Path(lock).name == name for lock in locks)
             self.assertEqual(result.stdout.count(advisory), expected)
