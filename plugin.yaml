@@ -413,6 +413,26 @@ lint:
           disable_upstream: true
           enabled: false
 
+    # zizmor checks workflow security offline, and is given no GitHub token.
+    #
+    # Upstream (v1.11.0 and v1.12.0) passes it GH_TOKEN and GITHUB_TOKEN and sets no
+    # severity threshold, so findings could change with the network, a check that
+    # needs no credential was handed two, and low and informational findings were
+    # reported too. `environment` is a sequence, which Trunk replaces, so naming
+    # one entry here drops both token entries; it can't be empty, because an empty
+    # sequence leaves upstream's in place. Trunk gives a linter only the environment its
+    # definition names. ZIZMOR_OFFLINE says the same as `--offline`.
+    #
+    # Only `run` is named on upstream's command, as for grype above. The linter
+    # stays off until a repository enables it.
+    - name: zizmor
+      commands:
+        - name: lint
+          run: zizmor --offline --min-severity=medium --format=sarif ${target}
+      environment:
+        - name: ZIZMOR_OFFLINE
+          value: "true"
+
     # oxlint lints; Prettier formats. trunk-io/plugins v1.11.0 gave oxlint a
     # `format` command that runs `oxfmt --write` at its own 100-column default,
     # beside Prettier at the fleet's 80. Two formatters on the same JavaScript

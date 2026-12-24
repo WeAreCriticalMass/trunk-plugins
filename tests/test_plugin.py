@@ -70,6 +70,24 @@ def run_shim(run: str, wrapper: Path, target: str) -> dict:
     return json.loads(result.stdout)
 
 
+class ZizmorTests(unittest.TestCase):
+    """Trunk replaces `environment`, so what is named here is all zizmor gets."""
+
+    def test_it_runs_offline_from_medium_severity(self) -> None:
+        self.assertEqual(
+            re.findall(r"^          run: (.+)$", definition("zizmor"), re.MULTILINE),
+            ["zizmor --offline --min-severity=medium --format=sarif ${target}"],
+        )
+
+    def test_its_environment_is_one_entry_and_holds_no_token(self) -> None:
+        # An empty list would leave upstream's two token entries in place.
+        environment = definition("zizmor").split("      environment:\n", 1)[1]
+        self.assertEqual(
+            environment.rstrip(),
+            '        - name: ZIZMOR_OFFLINE\n          value: "true"',
+        )
+
+
 class PinactShimTests(unittest.TestCase):
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
